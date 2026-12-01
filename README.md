@@ -1,6 +1,10 @@
-# Git Panel（WebStorm 风格）
+# Git 工作台（仿 WebStorm 操作界面风格）
 
-仿 WebStorm 的 Git Log 工具窗口，放在 VS Code 底部面板（与终端并列）。
+仿 WebStorm 的 Git Log 工具窗口，放在 VS Code 底部面板（与终端并列）。从 WebStorm / IntelliJ 转过来的用户打开就会用：`Alt+9` 打开、左侧分支树、中间提交图、右侧提交详情，右键菜单和操作习惯都尽量保持一致。
+
+![文件历史：左侧分支树、中间提交列表、右侧内嵌并排对比（自动换行）](media/screenshots/history-diff.png)
+
+![提交右键菜单：比较、新建分支、Cherry-pick、Revert、重置等](media/screenshots/commit-menu.png)
 
 ## 打开
 
@@ -87,3 +91,7 @@ code --install-extension git-panel.vsix
 - `src/webview/`：面板界面
 - `src/shared/`：协议类型与提交图布局算法（两端共用）
 - `media/`：样式与图标
+
+## 声明
+
+本插件为个人开发的开源项目，与 JetBrains 无关，未获其认可或赞助。WebStorm、IntelliJ IDEA 是 JetBrains s.r.o. 的商标，此处仅用于说明界面风格。

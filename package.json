@@ -1,16 +1,34 @@
 {
-  "name": "git-panel",
-  "displayName": "Git Panel（WebStorm 风格）",
-  "description": "仿 WebStorm 的 Git Log 工具窗口：自动跟随当前仓库、分支树、提交图、提交详情与常用分支/提交操作。",
+  "name": "git-workbench-ws",
+  "displayName": "Git 工作台",
+  "description": "仿 WebStorm 操作界面风格的 Git 工具窗口：分支树、提交图、文件历史与内嵌对比，常用分支/提交操作，自动跟随当前仓库。",
   "version": "0.5.6",
-  "publisher": "local",
-  "private": true,
-  "license": "UNLICENSED",
+  "icon": "media/logo.png",
+  "publisher": "ai-liangliang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/163hahah/git-panel.git"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
     "SCM Providers"
+  ],
+  "keywords": [
+    "webstorm",
+    "jetbrains",
+    "intellij",
+    "idea",
+    "git",
+    "git log",
+    "git graph",
+    "git history",
+    "branch",
+    "diff",
+    "blame",
+    "中文"
   ],
   "extensionDependencies": [
     "vscode.git"
@@ -203,7 +221,7 @@
   "scripts": {
     "compile": "tsc -p tsconfig.ext.json && tsc -p tsconfig.web.json",
     "watch": "tsc -p tsconfig.ext.json -w",
-    "package": "npm run compile && vsce package --allow-missing-repository --skip-license -o git-panel.vsix"
+    "package": "npm run compile && vsce package -o git-panel.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.14.10",

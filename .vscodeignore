@@ -9,3 +9,6 @@ node_modules/vscode-textmate/release/tests/**
 node_modules/vscode-textmate/release/wasm/**
 node_modules/**/*.md
 node_modules/**/*.d.ts
+.vscode/**
+.gitignore
+media/screenshots/**
