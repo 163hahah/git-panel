@@ -1,0 +1,488 @@
+import * as path from "path";
+import * as vscode from "vscode";
+import type {
+    ChangedFile,
+    DetailsPayload,
+    ExtensionMessage,
+    FileDiff,
+    Refs,
+    WebviewMessage,
+} from "../shared/protocol";
+import { kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol";
+import type { Actions } from "./actions";
+import { GitError, type Git } from "./git";
+import { Highlighter } from "./highlighter";
+import { keyOf, type RepoTracker } from "./repoTracker";
+import { kRevisionScheme, openPanelDiff, revisionUri } from "./revisionContent";
+
+/**
+ * 底部面板里的 Log 视图（WebviewView）。
+ * 负责把 webview 的请求翻译成 git 调用，并在仓库切换、仓库状态变化时推送更新。
+ */
+export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+    static readonly viewId = "gitPanel.log";
+
+    private view?: vscode.WebviewView;
+    private readonly disposables: vscode.Disposable[] = [];
+    private refsSignature = "";
+    private refreshTimer?: NodeJS.Timeout;
+    private watcher?: vscode.Disposable;
+    private watchedRoot?: string;
+    /** webview 脚本已就绪（收到 ready） */
+    private ready = false;
+    /** webview 未就绪时暂存的「显示历史」请求 */
+    private pendingHistory?: { root: string; path: string; follow: boolean };
+    /** 面板当前显示的仓库和路径过滤（取自最近一次首页日志请求） */
+    private shown?: { root: string; path: string };
+    private readonly highlighter = new Highlighter();
+
+    constructor(
+        private readonly extensionUri: vscode.Uri,
+        private readonly git: Git,
+        private readonly tracker: RepoTracker,
+        private readonly memento: vscode.Memento,
+        private readonly getActions: () => Actions,
+        private readonly onRefs: (refs: Refs | undefined) => void
+    ) {
+        this.disposables.push(
+            tracker.onDidChange(() => {
+                this.postState();
+                this.refsSignature = "";
+                void this.pushRefs();
+                this.watchCurrent();
+            }),
+            tracker.onDidChangeRepoState((root) => {
+                if (keyOf(root) === this.tracker.current) {
+                    this.scheduleRefresh();
+                }
+            }),
+            // 内嵌对比的语法高亮跟随颜色主题和语言扩展
+            vscode.window.onDidChangeActiveColorTheme(() => this.resetHighlight(false)),
+            vscode.workspace.onDidChangeConfiguration((e) => {
+                if (
+                    e.affectsConfiguration("workbench.colorTheme") ||
+                    e.affectsConfiguration("editor.tokenColorCustomizations") ||
+                    e.affectsConfiguration("files.associations")
+                ) {
+                    this.resetHighlight(false);
+                }
+            }),
+            vscode.extensions.onDidChange(() => this.resetHighlight(true))
+        );
+        this.watchCurrent();
+        void this.pushRefs();
+    }
+
+    private resetHighlight(all: boolean): void {
+        if (all) {
+            this.highlighter.resetAll();
+        } else {
+            this.highlighter.resetTheme();
+        }
+        this.post({ type: "highlightReset" });
+    }
+
+    dispose(): void {
+        this.disposables.forEach((d) => d.dispose());
+        this.watcher?.dispose();
+        clearTimeout(this.refreshTimer);
+    }
+
+    resolveWebviewView(view: vscode.WebviewView): void {
+        this.view = view;
+        const webRoot = vscode.Uri.joinPath(this.extensionUri, "out", "web");
+        view.webview.options = {
+            enableScripts: true,
+            localResourceRoots: [webRoot, vscode.Uri.joinPath(this.extensionUri, "media")],
+        };
+        view.webview.html = this.html(view.webview);
+        view.webview.onDidReceiveMessage((m: WebviewMessage) => this.onMessage(m), undefined, this.disposables);
+        view.onDidChangeVisibility(() => {
+            if (view.visible) {
+                this.refsSignature = "";
+                void this.pushRefs();
+            }
+        }, undefined, this.disposables);
+        view.onDidDispose(() => {
+            this.view = undefined;
+            this.ready = false;
+            this.shown = undefined;
+        });
+    }
+
+    /** 外部触发：分支/提交操作完成、手动刷新 */
+    refresh(): void {
+        this.scheduleRefresh(0, true);
+    }
+
+    /**
+     * 显示文件/文件夹历史（path 为空表示整个仓库）。调用前应已把当前仓库切到 root。
+     * webview 还没就绪时先暂存，收到 ready 后再发。
+     */
+    async showHistory(root: string, path: string, follow: boolean): Promise<void> {
+        const request = { root, path, follow };
+        if (this.view && this.ready) {
+            this.post({ type: "showHistory", ...request });
+        } else {
+            this.pendingHistory = request;
+        }
+        await vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
+    }
+
+    get visible(): boolean {
+        return !!this.view?.visible;
+    }
+
+    /** 面板可见，且正在显示该仓库、该路径的历史 */
+    isShowing(root: string, path: string): boolean {
+        return (
+            !!this.view?.visible &&
+            !!this.shown &&
+            keyOf(this.shown.root) === keyOf(root) &&
+            this.shown.path === path
+        );
+    }
+
+    filterLog(branches: string[]): void {
+        void vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
+        this.post({ type: "filterBranches", branches });
+    }
+
+    async loadRefs(root: string): Promise<Refs> {
+        const refs = await this.git.getRefs(root);
+        return { ...refs, favorites: this.favorites(root) };
+    }
+
+    toggleFavorite(root: string, ref: string): void {
+        const key = `gitPanel.favorites:${keyOf(root)}`;
+        const list = this.memento.get<string[]>(key, []);
+        const next = list.includes(ref) ? list.filter((r) => r !== ref) : [...list, ref];
+        void this.memento.update(key, next).then(() => {
+            this.refsSignature = "";
+            void this.pushRefs();
+        });
+    }
+
+    private favorites(root: string): string[] {
+        return this.memento.get<string[]>(`gitPanel.favorites:${keyOf(root)}`, []);
+    }
+
+    private currentRoot(): string | undefined {
+        return this.tracker.currentInfo()?.root;
+    }
+
+    private post(message: ExtensionMessage): void {
+        void this.view?.webview.postMessage(message);
+    }
+
+    private postState(): void {
+        this.post({
+            type: "state",
+            repos: this.tracker.list,
+            current: this.currentRoot() ?? null,
+            pinned: this.tracker.pinned,
+        });
+    }
+
+    private scheduleRefresh(delay = 300, force = false): void {
+        clearTimeout(this.refreshTimer);
+        this.refreshTimer = setTimeout(() => {
+            if (force) {
+                this.refsSignature = "";
+            }
+            void this.pushRefs(force);
+        }, delay);
+    }
+
+    /** 读取分支信息；有变化才推给 webview（webview 收到后自行刷新日志） */
+    private async pushRefs(force = false): Promise<void> {
+        const root = this.currentRoot();
+        if (!root) {
+            this.onRefs(undefined);
+            return;
+        }
+        try {
+            const refs = await this.loadRefs(root);
+            if (root !== this.currentRoot()) {
+                return;
+            }
+            this.onRefs(refs);
+            const signature = JSON.stringify(refs);
+            if (signature === this.refsSignature && !force) {
+                return;
+            }
+            this.refsSignature = signature;
+            this.post({ type: "refs", root, refs });
+        } catch (e) {
+            this.onRefs(undefined);
+            this.post({ type: "error", message: errorMessage(e) });
+        }
+    }
+
+    /** 监听当前仓库 .git 下的 HEAD/refs，覆盖不在内置 Git 扩展管理范围内的仓库 */
+    private watchCurrent(): void {
+        const root = this.currentRoot();
+        if (root === this.watchedRoot) {
+            return;
+        }
+        this.watcher?.dispose();
+        this.watcher = undefined;
+        this.watchedRoot = root;
+        if (!root) {
+            return;
+        }
+        void this.git.gitDirs(root).then((dirs) => {
+            if (root !== this.watchedRoot) {
+                return;
+            }
+            const watchers = dirs.map((dir) => {
+                const w = vscode.workspace.createFileSystemWatcher(
+                    new vscode.RelativePattern(
+                        vscode.Uri.file(dir),
+                        "{HEAD,ORIG_HEAD,MERGE_HEAD,CHERRY_PICK_HEAD,REVERT_HEAD,packed-refs,refs/**,logs/refs/stash,rebase-merge/**,rebase-apply/**}"
+                    )
+                );
+                const on = () => this.scheduleRefresh();
+                w.onDidChange(on);
+                w.onDidCreate(on);
+                w.onDidDelete(on);
+                return w;
+            });
+            this.watcher = vscode.Disposable.from(...watchers);
+        }, () => undefined);
+    }
+
+    private async onMessage(m: WebviewMessage): Promise<void> {
+        const root = this.currentRoot();
+        try {
+            switch (m.type) {
+                case "ready": {
+                    this.ready = true;
+                    this.postState();
+                    const pending = this.pendingHistory;
+                    this.pendingHistory = undefined;
+                    if (pending && keyOf(pending.root) === this.tracker.current) {
+                        this.post({ type: "showHistory", ...pending });
+                    }
+                    this.refsSignature = "";
+                    await this.pushRefs(true);
+                    return;
+                }
+                case "selectRepo":
+                    this.tracker.select(m.root);
+                    return;
+                case "setPinned":
+                    this.tracker.setPinned(m.pinned);
+                    return;
+                case "refresh":
+                    this.scheduleRefresh(0, true);
+                    return;
+                case "fetch":
+                    await this.getActions().fetch();
+                    return;
+                case "toggleFavorite":
+                    if (root) {
+                        this.toggleFavorite(root, m.ref);
+                    }
+                    return;
+                case "branchAction":
+                    await this.getActions().branchAction(m.action, m.ref, m.remote);
+                    return;
+                case "commitAction":
+                    await this.getActions().commitAction(m.action, m.hash, m.subject);
+                    return;
+                case "squashCommits":
+                    await this.getActions().squashCommits(m.oldest, m.newest);
+                    return;
+                case "stashAction":
+                    await this.getActions().stashAction(m.action, m.ref, m.hash);
+                    return;
+                case "tagAction":
+                    await this.getActions().tagAction(m.action, m.name);
+                    return;
+                case "operationAction":
+                    await this.getActions().operationAction(m.action);
+                    return;
+                case "workingAction":
+                    await this.getActions().workingAction(m.action);
+                    return;
+            }
+
+            if (!root) {
+                return;
+            }
+            switch (m.type) {
+                case "loadLog": {
+                    if (m.skip === 0) {
+                        this.shown = { root, path: m.filter.path.trim() };
+                    }
+                    const pageSize = vscode.workspace.getConfiguration("gitPanel").get<number>("pageSize", 300);
+                    const head = await this.git.getHead(root);
+                    const { commits, hasMore } = await this.git.getLog(root, m.filter, m.skip, pageSize, !!head.head);
+                    this.post({ type: "log", root, requestId: m.requestId, skip: m.skip, commits, hasMore });
+                    return;
+                }
+                case "loadDetails":
+                    await this.loadDetails(root, m.hashes, m.stash);
+                    return;
+                case "openDiff":
+                    await this.openDiff(root, m.from, m.to, m.file, m.preserveFocus);
+                    return;
+                case "loadFileDiff": {
+                    const s = diffSides(m.from, m.to, m.file);
+                    const diff = await this.git
+                        .getFileDiff(root, s.leftRef, s.leftPath, s.rightRef, s.rightPath)
+                        .catch((e): FileDiff => ({ lines: [], error: errorMessage(e) }));
+                    // 高亮失败不影响显示差异，只是不着色
+                    await this.highlighter
+                        .highlight(s.rightRef ? s.rightPath : s.leftPath, diff)
+                        .catch((e) => console.warn("[git-panel] 内嵌对比语法高亮失败", e));
+                    this.post({ type: "fileDiff", root, key: m.key, diff });
+                    return;
+                }
+                case "compareWithBranch":
+                    await this.getActions().compareFileWithBranch(root, m.path);
+                    return;
+                case "compareWithWorking": {
+                    const working = vscode.Uri.file(path.join(root, m.workingPath));
+                    try {
+                        await vscode.workspace.fs.stat(working);
+                    } catch {
+                        void vscode.window.showWarningMessage(`工作区中不存在 ${m.workingPath}`);
+                        return;
+                    }
+                    const title = `${path.basename(m.workingPath)} (${m.ref.slice(0, 8)} ↔ 工作区)`;
+                    await openPanelDiff(revisionUri(root, m.ref, m.path), working, title);
+                    return;
+                }
+                case "openWorkingFile": {
+                    const uri = vscode.Uri.file(path.join(root, m.path));
+                    try {
+                        await vscode.workspace.fs.stat(uri);
+                        const doc = await vscode.workspace.openTextDocument(uri);
+                        const pos = m.line ? doc.validatePosition(new vscode.Position(m.line - 1, 0)) : undefined;
+                        await vscode.window.showTextDocument(doc, {
+                            preview: true,
+                            selection: pos && new vscode.Range(pos, pos),
+                        });
+                    } catch {
+                        void vscode.window.showWarningMessage(`工作区中不存在 ${m.path}`);
+                    }
+                    return;
+                }
+            }
+        } catch (e) {
+            if (m.type === "loadLog") {
+                // 让 webview 结束加载状态
+                this.post({ type: "log", root: root ?? "", requestId: m.requestId, skip: m.skip, commits: [], hasMore: false });
+            }
+            this.post({ type: "error", message: errorMessage(e) });
+        }
+    }
+
+    private async loadDetails(root: string, hashes: string[], stash = false): Promise<void> {
+        let payload: DetailsPayload;
+        if (hashes[0] === kUncommitted) {
+            payload = { hashes, from: "HEAD", to: kWorkingTree, files: await this.git.getWorkingChanges(root) };
+            this.post({ type: "details", root, payload });
+            return;
+        }
+        if (stash) {
+            // 已跟踪文件：创建时的提交 → stash；未跟踪文件存放在第三个父提交里
+            const commit = await this.git.getCommitDetails(root, hashes[0]);
+            const [base, , untracked] = commit.parents;
+            const files = await this.git.getChangedFiles(root, base, commit.hash);
+            if (untracked) {
+                const extra = await this.git.getChangedFiles(root, kEmptyTree, untracked);
+                files.push(...extra.map((f) => ({ ...f, untracked: true, rightRef: untracked })));
+            }
+            payload = { hashes, commit, from: base, to: commit.hash, files };
+            this.post({ type: "details", root, payload });
+            return;
+        }
+        if (hashes.length === 2) {
+            // webview 按列表顺序传入 [较新, 较旧]
+            const [to, from] = hashes;
+            payload = { hashes, from, to, files: await this.git.getChangedFiles(root, from, to) };
+        } else {
+            const commit = await this.git.getCommitDetails(root, hashes[0]);
+            const from = commit.parents[0] ?? kEmptyTree;
+            payload = {
+                hashes,
+                commit,
+                from,
+                to: commit.hash,
+                files: await this.git.getChangedFiles(root, from, commit.hash),
+            };
+        }
+        this.post({ type: "details", root, payload });
+
+        if (hashes.length === 1) {
+            const branches = await this.git.getContainedIn(root, hashes[0]).catch(() => undefined);
+            if (branches) {
+                this.post({ type: "containedIn", root, hash: hashes[0], branches });
+            }
+        }
+    }
+
+    private async openDiff(root: string, from: string, to: string, file: ChangedFile, preserveFocus = false): Promise<void> {
+        const name = path.basename(file.path);
+        const options: vscode.TextDocumentShowOptions = { preview: true, preserveFocus };
+        if (to === kWorkingTree) {
+            const working = vscode.Uri.file(path.join(root, file.path));
+            if (file.status === "U") {
+                // 冲突文件直接打开，用编辑器里的冲突标记 / 合并编辑器解决
+                await vscode.window.showTextDocument(working, options);
+                return;
+            }
+            const left = revisionUri(root, file.status === "A" ? "" : "HEAD", file.oldPath ?? file.path);
+            const right = file.status === "D" ? revisionUri(root, "", file.path) : working;
+            await openPanelDiff(left, right, `${name} (HEAD ↔ 工作区)`, options);
+            return;
+        }
+        const { leftRef, leftPath, rightRef, rightPath } = diffSides(from, to, file);
+        const left = revisionUri(root, leftRef, leftPath);
+        const right = revisionUri(root, rightRef, rightPath);
+        const title = `${name} (${leftRef ? leftRef.slice(0, 8) : "新增"} ↔ ${rightRef ? rightRef.slice(0, 8) : "已删除"})`;
+        await openPanelDiff(left, right, title, options);
+    }
+
+    private html(webview: vscode.Webview): string {
+        const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join("");
+        const web = (p: string) => webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "out", "web", p));
+        const css = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "media", "log.css"));
+        return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource}; img-src ${webview.cspSource} data:;">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${css}">
+<title>Git Log</title>
+</head>
+<body>
+<div id="app"></div>
+<script type="module" nonce="${nonce}" src="${web("webview/main.js")}"></script>
+</body>
+</html>`;
+    }
+}
+
+/** 两个提交之间某个文件的左右两侧；ref 为空表示该侧不存在（新增 / 删除） */
+function diffSides(from: string, to: string, file: ChangedFile) {
+    return {
+        leftRef: file.status === "A" || from === kEmptyTree ? "" : from,
+        leftPath: file.oldPath ?? file.path,
+        rightRef: file.status === "D" ? "" : file.rightRef ?? to,
+        rightPath: file.path,
+    };
+}
+
+function errorMessage(e: unknown): string {
+    if (e instanceof GitError) {
+        return e.message;
+    }
+    return e instanceof Error ? e.message : String(e);
+}
+
+export { kRevisionScheme };

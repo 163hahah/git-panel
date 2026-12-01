@@ -1,0 +1,2055 @@
+import type {
+    BranchAction,
+    ChangedFile,
+    Commit,
+    CommitAction,
+    DetailsPayload,
+    ExtensionMessage,
+    FileDiff,
+    LogFilter,
+    OperationKind,
+    Refs,
+    RepoInfo,
+    Stash,
+    StashAction,
+    WebviewMessage,
+    WorkingAction,
+} from "../shared/protocol.js";
+import { kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol.js";
+import { GraphLayout, type GraphRow } from "../shared/graph.js";
+import { diffStats, renderDiff, type DiffMode } from "./diffView.js";
+
+declare function acquireVsCodeApi(): {
+    postMessage(message: unknown): void;
+    getState(): unknown;
+    setState(state: unknown): void;
+};
+
+const vscode = acquireVsCodeApi();
+const post = (m: WebviewMessage) => vscode.postMessage(m);
+
+// ------------------------------------------------------------------ 常量与持久化 UI 状态
+
+const kRowHeight = 22;
+const kLaneWidth = 12;
+const kOverscan = 15;
+
+interface UiState {
+    leftWidth: number;
+    rightWidth: number;
+    collapsed: Record<string, boolean>;
+    /** 详情区改动文件：true 平铺列表，false 按目录树显示 */
+    flatFiles: boolean;
+    /** 单个文件历史的内嵌对比：并排 / 合并 */
+    diffMode: DiffMode;
+    /** 内嵌对比时详情区的宽度；0 表示还没调整过，按窗口宽度的一半 */
+    diffWidth: number;
+    /** 内嵌对比的长行自动换行；默认不换行、横向滚动 */
+    diffWrap: boolean;
+}
+
+const ui: UiState = {
+    leftWidth: 220,
+    rightWidth: 360,
+    collapsed: {},
+    flatFiles: false,
+    diffMode: "split",
+    diffWidth: 0,
+    diffWrap: false,
+    ...((vscode.getState() as Partial<UiState> | undefined) ?? {}),
+};
+const saveUi = () => vscode.setState(ui);
+
+// ------------------------------------------------------------------ 运行时状态
+
+const emptyFilter = (): LogFilter => ({ branches: [], text: "", author: "", since: "", until: "", path: "", follow: false });
+
+let repos: RepoInfo[] = [];
+let current: string | null = null;
+let pinned = false;
+let refs: Refs | undefined;
+
+let filter: LogFilter = emptyFilter();
+let commits: Commit[] = [];
+let rows: GraphRow[] = [];
+let indexOf = new Map<string, number>();
+let layout = new GraphLayout();
+let hasMore = false;
+let loading = false;
+let requestId = 0;
+let showGraph = true;
+/** 「显示历史」后首页加载完成时自动选中第一个提交 */
+let autoSelectFirst = false;
+
+/** 列表顶部是否插入了「未提交的改动」伪行 */
+let hasWorkingRow = false;
+/** 选中的提交，按列表顺序（较新在前），最多 2 个 */
+let selected: string[] = [];
+/** 选中的是 stash（不在提交列表里）时为它的哈希 */
+let selectedStash: string | undefined;
+let details: DetailsPayload | undefined;
+let containedIn: { hash: string; branches: string[] } | undefined;
+const collapsedDirs = new Set<string>();
+/** 文件/文件夹历史中，详情区也显示与历史路径无关的文件 */
+let showAllFiles = false;
+/** 当前高亮（已打开 diff）的文件，`from|to|path` */
+let focusedFile: string | undefined;
+
+/** 内嵌对比：已取到的差异。key 含两侧提交哈希，内容不会变，可以一直缓存 */
+const diffCache = new Map<string, FileDiff>();
+/** 取差异失败的那一次（不缓存，重新选中提交时重试） */
+let diffError: { key: string; diff: FileDiff } | undefined;
+/** 已发出请求、还没返回的 key */
+let diffPending: string | undefined;
+/** 已展开的折叠段（段首行下标），换文件版本时清空 */
+let diffExpanded = new Set<number>();
+let diffExpandAll = false;
+/** 正在显示的内嵌对比 key：重绘同一份时保留滚动位置，换版本时滚到第一处改动 */
+let diffShownKey: string | undefined;
+/** 双击提交行时详情还没加载完：加载完后在编辑器里打开 diff */
+let pendingEditorDiff: string | undefined;
+
+interface Label {
+    text: string;
+    kind: "local" | "remote" | "tag" | "head" | "stash";
+    current?: boolean;
+    /** stash 标签对应的 stash 哈希 */
+    stash?: string;
+    /** 分支标签对应的分支名（本地与远程合并显示时为本地分支名） */
+    branch?: string;
+}
+
+const kOperationText: Record<OperationKind, string> = {
+    merge: "合并",
+    rebase: "变基",
+    cherryPick: "Cherry-pick",
+    revert: "Revert",
+};
+let labels = new Map<string, Label[]>();
+
+// ------------------------------------------------------------------ 工具函数
+
+function esc(s: string): string {
+    return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+function $(id: string): HTMLElement {
+    return document.getElementById(id)!;
+}
+
+function pad(n: number): string {
+    return n < 10 ? "0" + n : String(n);
+}
+
+function formatDate(sec: number, full = false): string {
+    const d = new Date(sec * 1000);
+    const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (!full) {
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const diff = (today.getTime() - new Date(d).setHours(0, 0, 0, 0)) / 86400000;
+        if (diff === 0) {
+            return `今天 ${time}`;
+        }
+        if (diff === 1) {
+            return `昨天 ${time}`;
+        }
+    }
+    return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${time}${full ? ":" + pad(d.getSeconds()) : ""}`;
+}
+
+function debounce<T extends unknown[]>(fn: (...a: T) => void, ms: number): (...a: T) => void {
+    let t: number | undefined;
+    return (...a: T) => {
+        clearTimeout(t);
+        t = window.setTimeout(() => fn(...a), ms);
+    };
+}
+
+let toastTimer: number | undefined;
+function toast(message: string): void {
+    const el = $("toast");
+    el.textContent = message;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => el.classList.remove("show"), 6000);
+}
+
+function copy(text: string): void {
+    void navigator.clipboard.writeText(text).then(
+        () => toast(`已复制：${text.length > 60 ? text.slice(0, 60) + "…" : text}`),
+        () => toast("复制失败")
+    );
+}
+
+// ------------------------------------------------------------------ 右键菜单
+
+type MenuItem = { label: string; run: () => void; danger?: boolean; disabled?: boolean } | "-";
+
+function showMenu(x: number, y: number, items: MenuItem[]): void {
+    const menu = $("menu");
+    menu.innerHTML = items
+        .map((item, i) =>
+            item === "-"
+                ? `<div class="menu-sep"></div>`
+                : `<div class="menu-item${item.danger ? " danger" : ""}${item.disabled ? " disabled" : ""}" data-i="${i}">${esc(item.label)}</div>`
+        )
+        .join("");
+    menu.classList.remove("hidden");
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = Math.max(0, Math.min(x, window.innerWidth - rect.width - 4)) + "px";
+    menu.style.top = Math.max(0, Math.min(y, window.innerHeight - rect.height - 4)) + "px";
+    menu.onclick = (e) => {
+        const el = (e.target as HTMLElement).closest<HTMLElement>(".menu-item");
+        if (!el || el.classList.contains("disabled")) {
+            return;
+        }
+        hideMenu();
+        const item = items[Number(el.dataset.i)];
+        if (item !== "-") {
+            item.run();
+        }
+    };
+}
+
+function hideMenu(): void {
+    $("menu").classList.add("hidden");
+}
+
+// ------------------------------------------------------------------ 骨架
+
+function buildShell(): void {
+    $("app").innerHTML = `
+<div class="toolbar">
+  <select id="repo" title="当前仓库（随编辑器 / 源代码管理选中自动切换）"></select>
+  <button id="pin" class="icon-btn" title="锁定当前仓库"></button>
+  <button id="refresh" class="icon-btn" title="刷新">⟳</button>
+  <button id="fetch" class="text-btn" title="git fetch --all --prune">Fetch</button>
+  <span class="tb-sep"></span>
+  <span id="f-history" class="chip active history hidden" title="正在查看该路径的历史"></span>
+  <input id="f-text" type="search" placeholder="提交信息 / 哈希" spellcheck="false">
+  <span id="f-branch" class="chip" title="点击左侧分支进行过滤，Ctrl 点击可多选"></span>
+  <input id="f-author" type="search" placeholder="作者" list="authors" spellcheck="false">
+  <datalist id="authors"></datalist>
+  <input id="f-since" type="date" title="起始日期">
+  <span class="dim">–</span>
+  <input id="f-until" type="date" title="截止日期">
+  <input id="f-path" type="search" placeholder="路径（相对仓库根目录）" spellcheck="false">
+  <button id="f-clear" class="text-btn" title="清除全部过滤条件">清除</button>
+</div>
+<div id="progress" class="progress"></div>
+<div id="op-banner" class="op-banner hidden"></div>
+<div class="main">
+  <div class="pane branches" id="branches-pane">
+    <input id="branch-search" type="search" placeholder="搜索分支" spellcheck="false">
+    <div id="branch-tree" class="tree" tabindex="0"></div>
+  </div>
+  <div class="splitter" id="split-left"></div>
+  <div class="pane log">
+    <div class="log-scroll" id="log-scroll" tabindex="0">
+      <div id="log-spacer"></div>
+      <div id="log-rows"></div>
+    </div>
+    <div class="empty hidden" id="log-empty"></div>
+  </div>
+  <div class="splitter" id="split-right"></div>
+  <div class="pane details" id="details"></div>
+</div>
+<div id="menu" class="menu hidden"></div>
+<div id="toast" class="toast"></div>`;
+
+    applyPaneWidths();
+
+    $("repo").addEventListener("change", (e) => post({ type: "selectRepo", root: (e.target as HTMLSelectElement).value }));
+    $("pin").addEventListener("click", () => post({ type: "setPinned", pinned: !pinned }));
+    $("refresh").addEventListener("click", () => post({ type: "refresh" }));
+    $("fetch").addEventListener("click", () => post({ type: "fetch" }));
+
+    const onText = debounce(() => {
+        filter.text = ($("f-text") as HTMLInputElement).value;
+        filter.author = ($("f-author") as HTMLInputElement).value;
+        const path = ($("f-path") as HTMLInputElement).value;
+        if (path !== filter.path) {
+            // 手动输入的路径不确定是文件还是目录，不跟踪重命名
+            filter.path = path;
+            filter.follow = false;
+        }
+        renderHistoryChip();
+        reloadLog(true);
+    }, 400);
+    for (const id of ["f-text", "f-author", "f-path"]) {
+        $(id).addEventListener("input", onText);
+    }
+    for (const id of ["f-since", "f-until"]) {
+        $(id).addEventListener("change", () => {
+            filter.since = ($("f-since") as HTMLInputElement).value;
+            filter.until = ($("f-until") as HTMLInputElement).value;
+            reloadLog(true);
+        });
+    }
+    $("f-clear").addEventListener("click", () => {
+        filter = emptyFilter();
+        syncFilterInputs();
+        renderBranches();
+        reloadLog(true);
+    });
+    $("f-history").addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).classList.contains("chip-x")) {
+            filter.path = "";
+            filter.follow = false;
+            syncFilterInputs();
+            reloadLog(true);
+        }
+    });
+    $("f-branch").addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).classList.contains("chip-x")) {
+            setBranchFilter([]);
+        }
+    });
+
+    $("op-banner").addEventListener("click", (e) => {
+        const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-op]");
+        if (!btn) {
+            return;
+        }
+        const op = btn.dataset.op!;
+        if (op === "files") {
+            if (hasWorkingRow) {
+                $("log-scroll").scrollTop = 0;
+                select([kUncommitted]);
+            } else {
+                post({ type: "workingAction", action: "openScm" });
+            }
+        } else {
+            post({ type: "operationAction", action: op as "continue" | "skip" | "abort" });
+        }
+    });
+
+    $("branch-search").addEventListener("input", renderBranches);
+    $("branch-tree").addEventListener("click", onBranchClick);
+    $("branch-tree").addEventListener("contextmenu", onBranchContext);
+
+    const scroll = $("log-scroll");
+    scroll.addEventListener("scroll", () => {
+        hideMenu();
+        renderRows();
+        maybeLoadMore();
+    });
+    scroll.addEventListener("click", onRowClick);
+    // 单个文件历史：双击提交在编辑器里打开完整 diff（详情还没加载完时等加载完再开）
+    scroll.addEventListener("dblclick", (e) => {
+        const i = rowIndexFromEvent(e);
+        if (i !== undefined && !openInlineDiffInEditor()) {
+            pendingEditorDiff = commits[i].hash;
+        }
+    });
+    scroll.addEventListener("contextmenu", onRowContext);
+    scroll.addEventListener("keydown", onLogKey);
+    new ResizeObserver(() => renderRows()).observe(scroll);
+
+    $("details").addEventListener("click", onDetailsClick);
+    $("details").addEventListener("dblclick", onDetailsClick);
+    $("details").addEventListener("contextmenu", onDetailsContext);
+
+    setupSplitter("split-left", () => "leftWidth", 1);
+    setupSplitter("split-right", () => (diffLayout() ? "diffWidth" : "rightWidth"), -1);
+
+    document.addEventListener("mousedown", (e) => {
+        if (!(e.target as HTMLElement).closest("#menu")) {
+            hideMenu();
+        }
+    });
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            hideMenu();
+        }
+    });
+    window.addEventListener("blur", hideMenu);
+}
+
+function applyPaneWidths(): void {
+    $("branches-pane").style.width = ui.leftWidth + "px";
+    $("details").style.width = (diffLayout() ? diffWidth() : ui.rightWidth) + "px";
+}
+
+/** 内嵌对比时详情区的宽度：没拖动过时取窗口宽度的一半 */
+function diffWidth(): number {
+    return ui.diffWidth || Math.max(420, Math.round(window.innerWidth * 0.5));
+}
+
+type WidthKey = "leftWidth" | "rightWidth" | "diffWidth";
+
+/** keyOf 在按下时求值：右侧分隔条在内嵌对比时调整的是 diffWidth */
+function setupSplitter(id: string, keyOf: () => WidthKey, dir: 1 | -1): void {
+    const el = $(id);
+    el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const key = keyOf();
+        const startX = e.clientX;
+        const start = key === "diffWidth" ? diffWidth() : ui[key];
+        const maxRatio = key === "diffWidth" ? 0.85 : 0.6;
+        el.classList.add("active");
+        const move = (ev: MouseEvent) => {
+            ui[key] = Math.max(120, Math.min(window.innerWidth * maxRatio, start + (ev.clientX - startX) * dir));
+            applyPaneWidths();
+            renderRows();
+        };
+        const up = () => {
+            el.classList.remove("active");
+            window.removeEventListener("mousemove", move);
+            window.removeEventListener("mouseup", up);
+            saveUi();
+        };
+        window.addEventListener("mousemove", move);
+        window.addEventListener("mouseup", up);
+    });
+}
+
+// ------------------------------------------------------------------ 工具栏
+
+function renderToolbar(): void {
+    const select = $("repo") as HTMLSelectElement;
+    select.innerHTML = repos.length
+        ? repos.map((r) => `<option value="${esc(r.root)}"${r.root === current ? " selected" : ""}>${esc(r.name)}</option>`).join("")
+        : `<option>没有 Git 仓库</option>`;
+    select.title = current ? `${current}\n随编辑器 / 源代码管理选中自动切换` : "";
+    const pin = $("pin");
+    pin.classList.toggle("on", pinned);
+    pin.title = pinned ? "已锁定：不随编辑器 / 源代码管理切换（点击解锁）" : "锁定当前仓库";
+    pin.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16"><path d="M9.6 1.5 14.5 6.4l-1.2 1.2-.9-.3-2.7 2.7.3 2.8-1.2 1.2-2.8-2.8L2.5 14.5l-.9-.1-.1-.9 3.3-3.5L2 7.2 3.2 6l2.8.3 2.7-2.7-.3-.9z" fill="${pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.1"/></svg>`;
+}
+
+function renderBanner(): void {
+    const el = $("op-banner");
+    const op = refs?.operation;
+    if (!op) {
+        el.classList.add("hidden");
+        return;
+    }
+    const text = kOperationText[op.kind];
+    const status = op.conflicts
+        ? `<b>${op.conflicts}</b> 个冲突文件待解决，解决后在源代码管理里暂存（git add），再点「继续」`
+        : "冲突已全部解决，可以继续";
+    const canSkip = op.kind === "rebase" || op.kind === "cherryPick";
+    el.innerHTML =
+        `<span class="op-icon">⚠</span>` +
+        `<span class="op-text"><b>${text}进行中</b>${op.progress ? `（${esc(op.progress)}）` : ""}${op.detail ? ` <span class="dim">${esc(op.detail)}</span>` : ""} — ${status}</span>` +
+        `<button class="text-btn" data-op="files" title="查看未提交的改动和冲突文件">查看文件</button>` +
+        `<button class="text-btn primary" data-op="continue"${op.conflicts ? ` title="还有冲突未解决"` : ""}>继续</button>` +
+        (canSkip ? `<button class="text-btn" data-op="skip" title="跳过当前这个提交">跳过</button>` : "") +
+        `<button class="text-btn" data-op="abort" title="回到${text}开始前的状态">中止</button>`;
+    el.classList.remove("hidden");
+}
+
+function renderBranchChip(): void {
+    const chip = $("f-branch");
+    if (filter.branches.length === 0) {
+        chip.innerHTML = "分支：全部";
+        chip.title = "点击左侧分支进行过滤，Ctrl 点击可多选";
+        chip.classList.remove("active");
+    } else {
+        chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span><span class="chip-x" title="清除分支过滤">×</span>`;
+        chip.title = filter.branches.join("\n");
+        chip.classList.add("active");
+    }
+}
+
+function renderHistoryChip(): void {
+    const chip = $("f-history");
+    const p = filter.path.trim();
+    if (!p) {
+        chip.classList.add("hidden");
+        return;
+    }
+    chip.classList.remove("hidden");
+    chip.title = `正在查看 ${p} 的历史${filter.follow ? "（跟踪重命名）" : ""}`;
+    // 路径过长时从左边截断（保留文件名），× 固定在最右边不被挤掉；&lrm; 防止 rtl 截断时把首尾的 / 挪位置
+    chip.innerHTML = `<span class="chip-label">历史：</span><span class="chip-text start">&lrm;${esc(p)}&lrm;</span><span class="chip-x" title="返回整个仓库">×</span>`;
+}
+
+function syncFilterInputs(): void {
+    ($("f-text") as HTMLInputElement).value = filter.text;
+    ($("f-author") as HTMLInputElement).value = filter.author;
+    ($("f-since") as HTMLInputElement).value = filter.since;
+    ($("f-until") as HTMLInputElement).value = filter.until;
+    ($("f-path") as HTMLInputElement).value = filter.path;
+    renderBranchChip();
+    renderHistoryChip();
+}
+
+function setBranchFilter(branches: string[]): void {
+    filter.branches = branches;
+    renderBranchChip();
+    renderBranches();
+    reloadLog(true);
+}
+
+// ------------------------------------------------------------------ 分支树
+
+interface TreeNode {
+    name: string;
+    path: string;
+    children: Map<string, TreeNode>;
+    branch?: { ref: string; remote: boolean; ahead?: number; behind?: number; gone?: boolean; current?: boolean };
+}
+
+function buildTree(rootPath: string, items: { name: string; display: string; data: NonNullable<TreeNode["branch"]> }[]): TreeNode {
+    const root: TreeNode = { name: "", path: rootPath, children: new Map() };
+    for (const item of items) {
+        const parts = item.display.split("/");
+        let node = root;
+        parts.forEach((part, i) => {
+            const leaf = i === parts.length - 1;
+            const key = leaf ? "\0" + part : part;
+            let child = node.children.get(key);
+            if (!child) {
+                child = { name: part, path: `${node.path}/${part}`, children: new Map() };
+                node.children.set(key, child);
+            }
+            if (leaf) {
+                child.branch = item.data;
+            }
+            node = child;
+        });
+    }
+    return root;
+}
+
+function renderBranches(): void {
+    const tree = $("branch-tree");
+    if (!refs) {
+        tree.innerHTML = `<div class="dim pad">加载中…</div>`;
+        return;
+    }
+    const query = ($("branch-search") as HTMLInputElement).value.trim().toLowerCase();
+    const active = new Set(filter.branches);
+    const fav = new Set(refs.favorites);
+    const html: string[] = [];
+
+    const item = (ref: string, text: string, depth: number, b: NonNullable<TreeNode["branch"]>) => {
+        const track = b.gone
+            ? `<span class="track gone" title="上游已删除">gone</span>`
+            : [b.ahead ? `<span class="track" title="待推送">↑${b.ahead}</span>` : "", b.behind ? `<span class="track" title="待拉取">↓${b.behind}</span>` : ""].join("");
+        const icon = b.current ? `<span class="b-icon current" title="当前分支">●</span>` : `<span class="b-icon">${b.remote ? "☁" : "⑂"}</span>`;
+        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${track}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span></div>`;
+    };
+    const folder = (key: string, label: string, depth: number, count?: number) => {
+        const collapsed = isCollapsed(key);
+        return `<div class="t-item folder" data-folder="${esc(key)}" style="padding-left:${8 + depth * 12}px"><span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="t-label">${esc(label)}</span>${count !== undefined ? `<span class="dim count">${count}</span>` : ""}</div>`;
+    };
+    const walk = (node: TreeNode, depth: number) => {
+        const entries = [...node.children.values()].sort((a, b) => {
+            const fa = a.branch ? 1 : 0;
+            const fb = b.branch ? 1 : 0;
+            return fa - fb || a.name.localeCompare(b.name);
+        });
+        for (const child of entries) {
+            if (child.branch) {
+                html.push(item(child.branch.ref, child.name, depth, child.branch));
+            } else {
+                html.push(folder(child.path, child.name, depth));
+                if (!isCollapsed(child.path)) {
+                    walk(child, depth + 1);
+                }
+            }
+        }
+    };
+
+    html.push(`<div class="t-item special${filter.branches.length === 0 ? " active" : ""}" data-all="1"><span class="b-icon">⊛</span><span class="t-label">全部分支</span></div>`);
+    if (refs.head) {
+        html.push(`<div class="t-item special${active.has("HEAD") ? " active" : ""}" data-ref="HEAD" data-remote="0"><span class="b-icon">⌂</span><span class="t-label">HEAD（${esc(refs.headBranch ?? refs.head.slice(0, 8))}）</span></div>`);
+    }
+
+    const localData = refs.local.map((b) => ({
+        name: b.name,
+        display: b.name,
+        data: { ref: b.name, remote: false, ahead: b.ahead, behind: b.behind, gone: b.gone, current: b.name === refs!.headBranch },
+    }));
+    const remoteData = refs.remote.map((b) => ({
+        name: b.name,
+        display: b.name,
+        data: { ref: b.name, remote: true },
+    }));
+
+    // 标签按版本号倒序，新的在前
+    const tagNames = [...new Set(refs.tags.map((t) => t.name))].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    const tagItem = (name: string, depth: number) =>
+        `<div class="t-item tag-item${active.has(name) ? " active" : ""}" data-ref="${esc(name)}" data-remote="0" data-tag="1" style="padding-left:${8 + depth * 12}px" title="标签 ${esc(name)}"><span class="b-icon">⌖</span><span class="t-label">${esc(name)}</span></div>`;
+
+    if (query) {
+        const matches = [...localData, ...remoteData].filter((b) => b.name.toLowerCase().includes(query));
+        const tagMatches = tagNames.filter((t) => t.toLowerCase().includes(query));
+        html.push(folder("search", `搜索结果`, 0, matches.length + tagMatches.length));
+        for (const m of matches) {
+            html.push(item(m.data.ref, m.name, 1, m.data));
+        }
+        for (const t of tagMatches) {
+            html.push(tagItem(t, 1));
+        }
+        tree.innerHTML = html.join("");
+        return;
+    }
+
+    const favItems = [...localData, ...remoteData].filter((b) => fav.has(b.name));
+    if (favItems.length) {
+        html.push(folder("fav", "★ 收藏", 0, favItems.length));
+        if (!isCollapsed("fav")) {
+            for (const f of favItems) {
+                html.push(item(f.data.ref, f.name, 1, f.data));
+            }
+        }
+    }
+
+    html.push(folder("local", "本地", 0, localData.length));
+    if (!isCollapsed("local")) {
+        walk(buildTree("local", localData), 1);
+    }
+    html.push(folder("remote", "远程", 0, remoteData.length));
+    if (!isCollapsed("remote")) {
+        walk(buildTree("remote", remoteData), 1);
+    }
+    if (tagNames.length) {
+        html.push(folder("tags", "标签", 0, tagNames.length));
+        if (!isCollapsed("tags")) {
+            for (const t of tagNames) {
+                html.push(tagItem(t, 1));
+            }
+        }
+    }
+    if (refs.stashes.length) {
+        html.push(folder("stash", "Stash", 0, refs.stashes.length));
+        if (!isCollapsed("stash")) {
+            for (const s of refs.stashes) {
+                const { text, branch } = stashText(s);
+                html.push(
+                    `<div class="t-item stash-item${selectedStash === s.hash ? " active" : ""}" data-stash="${s.hash}" style="padding-left:20px" title="${esc(s.ref)}  ${esc(s.message)}\n${formatDate(s.date, true)}\n单击查看改动，右键应用 / 恢复 / 删除">` +
+                        `<span class="b-icon">⧉</span><span class="t-label">${esc(text)}</span>${branch ? `<span class="dim stash-branch">${esc(branch)}</span>` : ""}</div>`
+                );
+            }
+        }
+    }
+    tree.innerHTML = html.join("");
+}
+
+/** 标签默认折叠（数量可能很多），其他分组默认展开 */
+function isCollapsed(key: string): boolean {
+    return ui.collapsed[key] ?? key === "tags";
+}
+
+/** 「On main: 说明」→ { text: 说明, branch: main }；「WIP on main: abc123 提交」→ { text: WIP abc123 提交, branch: main } */
+function stashText(s: Stash): { text: string; branch?: string } {
+    const m = /^(WIP on|On) ([^:]+): ([\s\S]*)$/.exec(s.message);
+    if (!m) {
+        return { text: s.message || s.ref };
+    }
+    return { text: m[1] === "WIP on" ? `WIP ${m[3]}` : m[3], branch: m[2] };
+}
+
+function findStash(hash: string | undefined): Stash | undefined {
+    return hash ? refs?.stashes.find((s) => s.hash === hash) : undefined;
+}
+
+function selectStash(hash: string): void {
+    selectedStash = hash;
+    selected = [hash];
+    renderRows();
+    renderBranches();
+    details = undefined;
+    containedIn = undefined;
+    collapsedDirs.clear();
+    renderDetails();
+    post({ type: "loadDetails", hashes: [hash], stash: true });
+}
+
+function onBranchClick(e: MouseEvent): void {
+    const target = e.target as HTMLElement;
+    const star = target.closest<HTMLElement>("[data-star]");
+    if (star) {
+        post({ type: "toggleFavorite", ref: star.dataset.star! });
+        return;
+    }
+    const el = target.closest<HTMLElement>(".t-item");
+    if (!el) {
+        return;
+    }
+    if (el.dataset.folder) {
+        const key = el.dataset.folder;
+        ui.collapsed[key] = !isCollapsed(key);
+        saveUi();
+        renderBranches();
+        return;
+    }
+    if (el.dataset.stash) {
+        selectStash(el.dataset.stash);
+        return;
+    }
+    if (el.dataset.all) {
+        setBranchFilter([]);
+        return;
+    }
+    const ref = el.dataset.ref;
+    if (!ref) {
+        return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+        const set = new Set(filter.branches);
+        if (set.has(ref)) {
+            set.delete(ref);
+        } else {
+            set.add(ref);
+        }
+        setBranchFilter([...set]);
+    } else {
+        setBranchFilter(filter.branches.length === 1 && filter.branches[0] === ref ? [] : [ref]);
+    }
+}
+
+function stashMenu(s: Stash): MenuItem[] {
+    const act = (action: StashAction) => () => post({ type: "stashAction", action, ref: s.ref, hash: s.hash });
+    return [
+        { label: "恢复（Pop：应用后删除这条 stash）", run: act("pop") },
+        { label: "应用（Apply：保留这条 stash）", run: act("apply") },
+        { label: "从此 stash 新建分支…", run: act("branch") },
+        "-",
+        { label: "查看改动", run: () => selectStash(s.hash) },
+        { label: "定位到创建时的提交", run: () => revealCommit(s.base) },
+        { label: `复制名称（${s.ref}）`, run: () => copy(s.ref) },
+        "-",
+        { label: "删除（Drop）…", run: act("drop"), danger: true },
+    ];
+}
+
+function tagMenu(name: string): MenuItem[] {
+    return [
+        { label: "只看此标签", run: () => setBranchFilter([name]) },
+        { label: `从 ${name} 新建分支…`, run: () => post({ type: "branchAction", action: "newBranchFrom", ref: name, remote: false }) },
+        "-",
+        { label: "推送到远程…", run: () => post({ type: "tagAction", action: "push", name }) },
+        { label: "复制标签名", run: () => copy(name) },
+        "-",
+        { label: "删除本地标签…", run: () => post({ type: "tagAction", action: "delete", name }), danger: true },
+    ];
+}
+
+function workingMenu(): MenuItem[] {
+    const act = (action: WorkingAction) => () => post({ type: "workingAction", action });
+    return [
+        { label: "Stash 改动…", run: act("stash") },
+        { label: "打开源代码管理", run: act("openScm") },
+        "-",
+        { label: "丢弃全部已跟踪文件的改动（reset --hard）…", run: act("discardAll"), danger: true },
+        { label: "删除未跟踪的文件（clean）…", run: act("cleanUntracked"), danger: true },
+    ];
+}
+
+function onBranchContext(e: MouseEvent): void {
+    e.preventDefault();
+    const target = e.target as HTMLElement;
+    const stashEl = target.closest<HTMLElement>("[data-stash]");
+    if (stashEl) {
+        const s = findStash(stashEl.dataset.stash);
+        if (s) {
+            showMenu(e.clientX, e.clientY, stashMenu(s));
+        }
+        return;
+    }
+    const el = target.closest<HTMLElement>(".t-item.branch, .t-item[data-ref]");
+    if (!el || !refs) {
+        return;
+    }
+    const ref = el.dataset.ref!;
+    if (ref === "HEAD") {
+        return;
+    }
+    if (el.dataset.tag) {
+        showMenu(e.clientX, e.clientY, tagMenu(ref));
+        return;
+    }
+    showMenu(e.clientX, e.clientY, branchMenu(ref, el.dataset.remote === "1"));
+}
+
+/** 分支右键菜单：左侧分支树和提交列表上的分支标签共用 */
+function branchMenu(ref: string, remote: boolean): MenuItem[] {
+    if (!refs) {
+        return [];
+    }
+    const isCurrent = !remote && ref === refs.headBranch;
+    const cur = refs.headBranch ?? "HEAD";
+    const act = (action: BranchAction) => () => post({ type: "branchAction", action, ref, remote });
+    const items: MenuItem[] = [];
+    if (!isCurrent) {
+        items.push({ label: "Checkout", run: act("checkout") });
+    }
+    items.push({ label: `从 ${ref} 新建分支…`, run: act("newBranchFrom") });
+    if (!isCurrent) {
+        items.push(
+            "-",
+            { label: `与 ${cur} 比较`, run: act("compareWithCurrent") },
+            { label: `合并到 ${cur}`, run: act("mergeIntoCurrent") },
+            { label: `将 ${cur} 变基到 ${ref}`, run: act("rebaseCurrentOnto") }
+        );
+    }
+    // 目标分支弹窗选择，不限于当前分支（扩展端弹出分支列表）
+    if (isCurrent) {
+        items.push("-");
+    }
+    items.push(
+        { label: "与其他分支比较…", run: act("compareWithOther") },
+        { label: "合并到其他分支…", run: act("mergeIntoOther") },
+        { label: `将其他分支变基到 ${ref}…`, run: act("rebaseOtherOnto") }
+    );
+    if (!remote) {
+        items.push(
+            "-",
+            { label: "Push…", run: act("push") },
+            { label: isCurrent ? "Pull" : "更新（快进到上游）", run: act("pull") },
+            { label: "重命名…", run: act("rename") }
+        );
+    }
+    items.push(
+        "-",
+        { label: "只看此分支", run: () => setBranchFilter([ref]) },
+        { label: refs.favorites.includes(ref) ? "取消收藏" : "收藏", run: () => post({ type: "toggleFavorite", ref }) },
+        { label: "复制分支名", run: () => copy(ref) }
+    );
+    if (!remote && !isCurrent) {
+        items.push("-", { label: "删除", run: act("delete"), danger: true });
+    }
+    return items;
+}
+
+// ------------------------------------------------------------------ 提交列表
+
+function rebuildLabels(): void {
+    labels = new Map();
+    if (!refs) {
+        return;
+    }
+    const add = (hash: string, l: Label) => {
+        const list = labels.get(hash);
+        if (list) {
+            list.push(l);
+        } else {
+            labels.set(hash, [l]);
+        }
+    };
+    const remoteAt = new Map(refs.remote.map((r) => [r.name, r.hash]));
+    const merged = new Set<string>();
+    for (const b of refs.local) {
+        // 本地分支与同名远程分支指向同一提交时合并显示，如「origin & main」
+        const sameRemote = b.upstream && remoteAt.get(b.upstream) === b.hash ? b.upstream : undefined;
+        if (sameRemote) {
+            merged.add(sameRemote);
+        }
+        add(b.hash, {
+            text: sameRemote ? `${sameRemote.slice(0, sameRemote.indexOf("/"))} & ${b.name}` : b.name,
+            kind: "local",
+            current: b.name === refs.headBranch,
+            branch: b.name,
+        });
+    }
+    for (const r of refs.remote) {
+        if (!merged.has(r.name)) {
+            add(r.hash, { text: r.name, kind: "remote", branch: r.name });
+        }
+    }
+    for (const t of refs.tags) {
+        add(t.hash, { text: t.name, kind: "tag" });
+    }
+    for (const s of refs.stashes) {
+        add(s.base, { text: s.ref, kind: "stash", stash: s.hash });
+    }
+    if (refs.head && !refs.headBranch) {
+        add(refs.head, { text: "HEAD", kind: "head", current: true });
+    }
+    for (const list of labels.values()) {
+        list.sort((a, b) => Number(!!b.current) - Number(!!a.current));
+    }
+}
+
+function graphSvg(row: GraphRow, isHead: boolean, isWorking = false): string {
+    const w = Math.max(row.width, 1) * kLaneWidth + 4;
+    const h = kRowHeight;
+    const mid = h / 2;
+    const x = (c: number) => kLaneWidth / 2 + c * kLaneWidth + 2;
+    const parts: string[] = [];
+    for (const s of row.top) {
+        const x1 = x(s.from);
+        const x2 = x(s.to);
+        parts.push(
+            x1 === x2
+                ? `<path class="g${s.color}" d="M${x1} 0V${mid}"/>`
+                : `<path class="g${s.color}" d="M${x1} 0C${x1} ${mid * 0.7} ${x2} ${mid * 0.3} ${x2} ${mid}"/>`
+        );
+    }
+    for (const s of row.bottom) {
+        const x1 = x(s.from);
+        const x2 = x(s.to);
+        parts.push(
+            x1 === x2
+                ? `<path class="g${s.color}" d="M${x1} ${mid}V${h}"/>`
+                : `<path class="g${s.color}" d="M${x1} ${mid}C${x1} ${mid + mid * 0.7} ${x2} ${mid + mid * 0.3} ${x2} ${h}"/>`
+        );
+    }
+    const cx = x(row.col);
+    parts.push(
+        isWorking
+            ? `<circle class="node working g${row.color}" cx="${cx}" cy="${mid}" r="3.5"/>`
+            : isHead
+            ? `<circle class="node head f${row.color}" cx="${cx}" cy="${mid}" r="4.5"/>`
+            : `<circle class="node f${row.color}" cx="${cx}" cy="${mid}" r="${row.merge ? 3 : 3.5}"/>`
+    );
+    return `<svg width="${w}" height="${h}">${parts.join("")}</svg>`;
+}
+
+function labelHtml(list: Label[] | undefined): string {
+    if (!list?.length) {
+        return "";
+    }
+    const shown = list.slice(0, 3);
+    const more = list.length - shown.length;
+    return (
+        `<span class="labels">` +
+        shown
+            .map((l) => {
+                const data =
+                    l.kind === "tag"
+                        ? ` data-tag="${esc(l.text)}"`
+                        : l.kind === "stash"
+                          ? ` data-stash="${l.stash}"`
+                          : l.branch
+                            ? ` data-branch="${esc(l.branch)}" data-remote="${l.kind === "remote" ? 1 : 0}"`
+                            : "";
+                const title =
+                    l.kind === "stash"
+                        ? `${l.text}：${findStash(l.stash)?.message ?? ""}\n单击查看改动，右键应用 / 恢复 / 删除`
+                        : l.kind === "tag"
+                          ? `标签 ${l.text}（右键操作）`
+                          : l.branch
+                            ? `${l.kind === "remote" ? "远程分支" : "分支"} ${l.text}（右键：检出 / 合并 / 变基等）`
+                            : l.text;
+                return `<span class="label ${l.kind}${l.current ? " current" : ""}"${data} title="${esc(title)}">${l.current ? "◆ " : ""}${esc(l.text)}</span>`;
+            })
+            .join("") +
+        (more > 0 ? `<span class="label more" title="${esc(list.slice(3).map((l) => l.text).join("\n"))}">+${more}</span>` : "") +
+        `</span>`
+    );
+}
+
+function renderRows(): void {
+    const scroll = $("log-scroll");
+    const container = $("log-rows");
+    $("log-spacer").style.height = commits.length * kRowHeight + "px";
+
+    const empty = $("log-empty");
+    if (!current) {
+        empty.textContent = "没有检测到 Git 仓库。打开某个仓库里的文件，或在资源管理器里右键项目文件夹 →「查看此项目的 Git 日志」。";
+        empty.classList.remove("hidden");
+    } else if (!loading && commits.length === 0) {
+        empty.textContent = "没有匹配的提交。";
+        empty.classList.remove("hidden");
+    } else {
+        empty.classList.add("hidden");
+    }
+
+    const start = Math.max(0, Math.floor(scroll.scrollTop / kRowHeight) - kOverscan);
+    const end = Math.min(commits.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / kRowHeight) + kOverscan);
+    const sel = new Set(selected);
+    const head = refs?.head;
+    const html: string[] = [];
+    for (let i = start; i < end; i++) {
+        const c = commits[i];
+        if (c.hash === kUncommitted) {
+            const op = refs?.operation;
+            html.push(
+                `<div class="row working${sel.has(c.hash) ? " selected" : ""}" data-i="${i}" style="top:${i * kRowHeight}px" title="单击查看改动；右键 Stash / 丢弃">` +
+                    `<span class="c-subject">${showGraph ? `<span class="graph">${graphSvg(rows[i], false, true)}</span>` : `<span class="dot-gap"></span>`}` +
+                    `<span class="subject-text">未提交的改动（${refs?.uncommitted ?? 0} 个文件）${op?.conflicts ? `<span class="conflict-badge">${op.conflicts} 个冲突</span>` : ""}</span></span>` +
+                    `<span class="c-author"></span><span class="c-date"></span><span class="c-hash">*</span>` +
+                    `</div>`
+            );
+            continue;
+        }
+        const isHead = c.hash === head;
+        html.push(
+            `<div class="row${sel.has(c.hash) ? " selected" : ""}${isHead ? " head" : ""}" data-i="${i}" style="top:${i * kRowHeight}px">` +
+                `<span class="c-subject">${showGraph ? `<span class="graph">${graphSvg(rows[i], isHead)}</span>` : `<span class="dot-gap"></span>`}` +
+                `<span class="subject-text" title="${esc(c.subject)}">${esc(c.subject)}</span>${labelHtml(labels.get(c.hash))}</span>` +
+                `<span class="c-author" title="${esc(c.author)} <${esc(c.email)}>">${esc(c.author)}</span>` +
+                `<span class="c-date">${formatDate(c.date)}</span>` +
+                `<span class="c-hash">${c.hash.slice(0, 8)}</span>` +
+                `</div>`
+        );
+    }
+    if (loading && commits.length > 0 && hasMore) {
+        html.push(`<div class="row loading-row" style="top:${commits.length * kRowHeight}px">加载更多…</div>`);
+    }
+    container.innerHTML = html.join("");
+}
+
+function reloadLog(resetScroll: boolean): void {
+    if (!current) {
+        commits = [];
+        renderRows();
+        return;
+    }
+    requestId++;
+    loading = true;
+    $("progress").classList.add("on");
+    // --follow 不改写父提交，图会断开，所以文件历史只显示列表
+    showGraph = !(filter.text.trim() || filter.author.trim() || filter.since || filter.until || (filter.follow && filter.path.trim()));
+    if (resetScroll) {
+        $("log-scroll").scrollTop = 0;
+    }
+    post({ type: "loadLog", requestId, filter: { ...filter, branches: [...filter.branches] }, skip: 0 });
+}
+
+function maybeLoadMore(): void {
+    const scroll = $("log-scroll");
+    if (!hasMore || loading) {
+        return;
+    }
+    if (scroll.scrollTop + scroll.clientHeight > commits.length * kRowHeight - 30 * kRowHeight) {
+        loading = true;
+        $("progress").classList.add("on");
+        post({ type: "loadLog", requestId, filter: { ...filter, branches: [...filter.branches] }, skip: realCount() });
+    }
+}
+
+/** 已加载的真实提交数（不含「未提交的改动」伪行） */
+function realCount(): number {
+    return commits.length - (hasWorkingRow ? 1 : 0);
+}
+
+/** 当前过滤条件下是否在顶部显示「未提交的改动」：有改动、能看到 HEAD、没有按文本/作者/日期/路径过滤 */
+function wantWorkingRow(): boolean {
+    if (!refs?.head || !refs.uncommitted) {
+        return false;
+    }
+    if (filter.text.trim() || filter.author.trim() || filter.since || filter.until || filter.path.trim()) {
+        return false;
+    }
+    return (
+        filter.branches.length === 0 ||
+        filter.branches.includes("HEAD") ||
+        (!!refs.headBranch && filter.branches.includes(refs.headBranch))
+    );
+}
+
+function onLog(m: Extract<ExtensionMessage, { type: "log" }>): void {
+    if (m.root !== current || m.requestId !== requestId) {
+        return;
+    }
+    if (m.skip === 0) {
+        commits = [];
+        rows = [];
+        layout = new GraphLayout();
+        hasWorkingRow = wantWorkingRow();
+        if (hasWorkingRow) {
+            // 伪提交：父提交是 HEAD，泳道会一路连到 HEAD 节点
+            const working: Commit = { hash: kUncommitted, parents: [refs!.head!], author: "", email: "", date: 0, subject: "" };
+            rows.push(layout.add(working.hash, working.parents));
+            commits.push(working);
+        }
+    } else if (m.skip !== realCount()) {
+        return;
+    }
+    for (const c of m.commits) {
+        rows.push(layout.add(c.hash, c.parents));
+        commits.push(c);
+    }
+    indexOf = new Map(commits.map((c, i) => [c.hash, i]));
+    hasMore = m.hasMore;
+    loading = false;
+    $("progress").classList.remove("on");
+
+    if (m.skip === 0 && !selectedStash) {
+        const kept = selected.filter((h) => indexOf.has(h));
+        if (kept.length !== selected.length) {
+            selected = kept;
+            requestDetails();
+        }
+    }
+    if (m.skip === 0) {
+        updateAuthors();
+        if (autoSelectFirst) {
+            autoSelectFirst = false;
+            if (commits.length && selected.length === 0) {
+                select([commits[0].hash]);
+                $("log-scroll").focus();
+            }
+        }
+    }
+    renderRows();
+    maybeLoadMore();
+}
+
+function updateAuthors(): void {
+    const names = [...new Set(commits.map((c) => c.author))].slice(0, 200);
+    $("authors").innerHTML = names.map((n) => `<option value="${esc(n)}">`).join("");
+}
+
+function select(hashes: string[]): void {
+    if (selectedStash) {
+        selectedStash = undefined;
+        renderBranches();
+    }
+    selected = hashes.sort((a, b) => (indexOf.get(a) ?? 0) - (indexOf.get(b) ?? 0));
+    renderRows();
+    requestDetails();
+}
+
+function requestDetails(): void {
+    details = undefined;
+    containedIn = undefined;
+    collapsedDirs.clear();
+    showAllFiles = false;
+    focusedFile = undefined;
+    pendingEditorDiff = undefined;
+    diffError = undefined;
+    renderDetails();
+    if (selected.length) {
+        post({ type: "loadDetails", hashes: [...selected] });
+    }
+}
+
+function rowIndexFromEvent(e: MouseEvent): number | undefined {
+    const el = (e.target as HTMLElement).closest<HTMLElement>(".row[data-i]");
+    return el ? Number(el.dataset.i) : undefined;
+}
+
+function onRowClick(e: MouseEvent): void {
+    const stashLabel = (e.target as HTMLElement).closest<HTMLElement>(".label[data-stash]");
+    if (stashLabel) {
+        selectStash(stashLabel.dataset.stash!);
+        return;
+    }
+    const i = rowIndexFromEvent(e);
+    if (i === undefined) {
+        return;
+    }
+    const hash = commits[i].hash;
+    // 未提交的改动不参与「两个提交比较」
+    if (hash === kUncommitted || selected.includes(kUncommitted)) {
+        if (!(selected.length === 1 && selected[0] === hash)) {
+            select([hash]);
+        }
+        return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+        if (selected.includes(hash)) {
+            select(selected.filter((h) => h !== hash));
+        } else {
+            select(selected.length === 0 ? [hash] : [selected[0], hash]);
+        }
+    } else if (!(selected.length === 1 && selected[0] === hash)) {
+        select([hash]);
+    }
+}
+
+function onRowContext(e: MouseEvent): void {
+    e.preventDefault();
+    const target = e.target as HTMLElement;
+    const tagLabel = target.closest<HTMLElement>(".label[data-tag]");
+    if (tagLabel) {
+        showMenu(e.clientX, e.clientY, tagMenu(tagLabel.dataset.tag!));
+        return;
+    }
+    const stashLabel = target.closest<HTMLElement>(".label[data-stash]");
+    if (stashLabel) {
+        const s = findStash(stashLabel.dataset.stash);
+        if (s) {
+            showMenu(e.clientX, e.clientY, stashMenu(s));
+        }
+        return;
+    }
+    // 提交行上的分支标签：弹出与左侧分支树相同的分支菜单
+    const branchLabel = target.closest<HTMLElement>(".label[data-branch]");
+    if (branchLabel) {
+        showMenu(e.clientX, e.clientY, branchMenu(branchLabel.dataset.branch!, branchLabel.dataset.remote === "1"));
+        return;
+    }
+    const i = rowIndexFromEvent(e);
+    if (i === undefined) {
+        return;
+    }
+    const c = commits[i];
+    if (!selected.includes(c.hash)) {
+        select([c.hash]);
+    }
+    if (c.hash === kUncommitted) {
+        showMenu(e.clientX, e.clientY, workingMenu());
+        return;
+    }
+    const act = (action: CommitAction) => () => post({ type: "commitAction", action, hash: c.hash, subject: c.subject });
+    const items: MenuItem[] = [
+        { label: "复制提交哈希", run: () => copy(c.hash) },
+        { label: "复制提交信息", run: () => copy(c.subject) },
+        { label: "在浏览器中查看", run: act("openInBrowser") },
+        "-",
+        ...(filter.follow && historyPath()
+            ? ([
+                  {
+                      label: "与本地版本比较",
+                      run: () => post({ type: "compareWithWorking", ref: c.hash, path: pathInCommit(c.hash), workingPath: historyPath() }),
+                  },
+                  // 与提交无关：本地文件 ↔ 所选分支里的同一文件
+                  { label: "本地文件与分支比较…", run: () => post({ type: "compareWithBranch", path: historyPath() }) },
+                  "-",
+              ] as MenuItem[])
+            : []),
+        { label: "从此提交新建分支…", run: act("newBranch") },
+        { label: "新建标签…", run: act("newTag") },
+        { label: "检出此提交（游离 HEAD）", run: act("checkoutRevision") },
+        "-",
+        ...mergeItems(c),
+        { label: "Cherry-pick 到当前分支", run: act("cherryPick") },
+        { label: "Revert", run: act("revert") },
+        // 根提交、合并提交、不在当前分支上的提交由扩展端按真实提交校验并提示
+        { label: "撤销提交（保留改动）…", run: act("undoCommit") },
+        // 压缩：Ctrl 选中两个提交时压缩两者之间（含两端）的提交，否则从这个提交压缩到 HEAD
+        selected.length === 2 && selected.includes(c.hash) && !selected.includes(kUncommitted)
+            ? { label: "压缩选中范围的提交…", run: () => post({ type: "squashCommits", oldest: selected[1], newest: selected[0] }) }
+            : { label: "从这里压缩到 HEAD…", run: () => post({ type: "squashCommits", oldest: c.hash }) },
+        { label: `将 ${refs?.headBranch ?? "HEAD"} 重置到这里…`, run: act("resetCurrent"), danger: true },
+    ];
+    showMenu(e.clientX, e.clientY, items);
+}
+
+/**
+ * 提交右键菜单里的合并项：
+ * 提交上有分支标签时每个分支一组（按分支名合并）；没有分支标签时合并到此提交为止。
+ * 「→ 当前分支」在游离 HEAD、提交就是 HEAD 时不显示；「→ 其他分支…」由扩展端弹出分支选择，
+ * 因此当前分支自己的标签也有这一项（如把当前分支合并到 staging）。已包含在目标分支里的由扩展端提示无需合并。
+ */
+function mergeItems(c: Commit): MenuItem[] {
+    if (!refs) {
+        return [];
+    }
+    const cur = refs.headBranch;
+    const intoCurrent = !!cur && c.hash !== refs.head;
+    const branches = (labels.get(c.hash) ?? []).filter((l) => l.branch);
+    if (branches.length) {
+        return branches.flatMap((l) => {
+            const send = (action: BranchAction) => () => post({ type: "branchAction", action, ref: l.branch!, remote: l.kind === "remote" });
+            const items: MenuItem[] = [];
+            if (intoCurrent && l.branch !== cur) {
+                items.push({ label: `合并 ${l.branch} 到 ${cur}`, run: send("mergeIntoCurrent") });
+            }
+            items.push({ label: `合并 ${l.branch} 到其他分支…`, run: send("mergeIntoOther") });
+            return items;
+        });
+    }
+    const send = (action: CommitAction) => () => post({ type: "commitAction", action, hash: c.hash, subject: c.subject });
+    return [
+        ...(intoCurrent ? [{ label: `合并到此提交为止 → ${cur}`, run: send("mergeIntoCurrent") }] : []),
+        { label: "合并到此提交为止 → 其他分支…", run: send("mergeIntoOther") },
+    ];
+}
+
+function onLogKey(e: KeyboardEvent): void {
+    if (!commits.length) {
+        return;
+    }
+    const scroll = $("log-scroll");
+    const page = Math.max(1, Math.floor(scroll.clientHeight / kRowHeight) - 1);
+    const cur = selected.length ? indexOf.get(selected[selected.length - 1]) ?? -1 : -1;
+    let next: number | undefined;
+    switch (e.key) {
+        case "ArrowDown":
+            next = cur + 1;
+            break;
+        case "ArrowUp":
+            next = cur - 1;
+            break;
+        case "PageDown":
+            next = cur + page;
+            break;
+        case "PageUp":
+            next = cur - page;
+            break;
+        case "Home":
+            next = 0;
+            break;
+        case "End":
+            next = commits.length - 1;
+            break;
+        case "Enter":
+            if (openInlineDiffInEditor()) {
+                e.preventDefault();
+            }
+            return;
+        case "c": {
+            const hashes = selected.filter((h) => h !== kUncommitted);
+            if ((e.ctrlKey || e.metaKey) && hashes.length) {
+                copy(hashes.join(" "));
+                e.preventDefault();
+            }
+            return;
+        }
+        default:
+            return;
+    }
+    e.preventDefault();
+    next = Math.max(0, Math.min(commits.length - 1, next));
+    select([commits[next].hash]);
+    const top = next * kRowHeight;
+    if (top < scroll.scrollTop) {
+        scroll.scrollTop = top;
+    } else if (top + kRowHeight > scroll.scrollTop + scroll.clientHeight) {
+        scroll.scrollTop = top + kRowHeight - scroll.clientHeight;
+    }
+}
+
+function revealCommit(hash: string): void {
+    const i = indexOf.get(hash);
+    if (i === undefined) {
+        toast("该提交不在当前已加载的列表中");
+        return;
+    }
+    const scroll = $("log-scroll");
+    scroll.scrollTop = Math.max(0, i * kRowHeight - scroll.clientHeight / 2);
+    select([hash]);
+}
+
+// ------------------------------------------------------------------ 详情
+
+interface DirNode {
+    name: string;
+    path: string;
+    dirs: Map<string, DirNode>;
+    files: ChangedFile[];
+}
+
+function buildFileTree(files: ChangedFile[]): DirNode {
+    const root: DirNode = { name: "", path: "", dirs: new Map(), files: [] };
+    for (const f of files) {
+        const parts = f.path.split("/");
+        let node = root;
+        for (const part of parts.slice(0, -1)) {
+            let child = node.dirs.get(part);
+            if (!child) {
+                child = { name: part, path: node.path ? `${node.path}/${part}` : part, dirs: new Map(), files: [] };
+                node.dirs.set(part, child);
+            }
+            node = child;
+        }
+        node.files.push(f);
+    }
+    // 只有一个子目录且没有文件的目录链压缩成一行，如 src/modules
+    const compress = (node: DirNode): DirNode => {
+        for (const [k, child] of node.dirs) {
+            let c = child;
+            while (c.files.length === 0 && c.dirs.size === 1) {
+                const only = [...c.dirs.values()][0];
+                c = { ...only, name: `${c.name}/${only.name}` };
+            }
+            node.dirs.set(k, compress(c));
+        }
+        return node;
+    };
+    return compress(root);
+}
+
+/** 正在查看历史的文件/文件夹路径；为空表示没有按路径过滤 */
+function historyPath(): string {
+    return filter.path.trim().replace(/\/+$/, "");
+}
+
+/** 单个文件的历史中，该文件在某个提交里的路径（改名前的提交是旧路径） */
+function pathInCommit(hash: string): string {
+    const i = indexOf.get(hash);
+    if (filter.follow && i !== undefined) {
+        // 合并提交等没有改动记录时，取较新提交里的路径
+        for (let j = i; j >= 0; j--) {
+            if (commits[j].path) {
+                return commits[j].path!;
+            }
+        }
+    }
+    return historyPath();
+}
+
+/** 与正在查看的历史路径相关的文件；没有按路径过滤时都不相关 */
+function isRelated(f: ChangedFile, d: DetailsPayload): boolean {
+    const base = historyPath();
+    if (!base || d.to === kWorkingTree) {
+        return false;
+    }
+    const paths = [...new Set([base, ...d.hashes.map(pathInCommit)])];
+    return [f.path, f.oldPath].some((p) => !!p && paths.some((h) => p === h || p.startsWith(h + "/")));
+}
+
+function fileKey(d: DetailsPayload, f: ChangedFile): string {
+    return `${d.from}|${d.to}|${f.path}`;
+}
+
+/** 工作区中对应的文件：单个文件的历史里取当前路径（可能已改名） */
+function workingPathOf(f: ChangedFile, d: DetailsPayload): string {
+    return filter.follow && isRelated(f, d) ? historyPath() : f.path;
+}
+
+const kStatusText: Record<string, string> = { A: "新增", M: "修改", D: "删除", R: "重命名", C: "复制", T: "类型变更", U: "未合并" };
+
+// ------------------------------------------------------------------ 内嵌对比（单个文件历史）
+
+/**
+ * 单个文件的历史里选中了提交、且没切到「显示全部文件」时，详情区按内嵌对比布局（宽度用 diffWidth）。
+ * 详情还在加载时也按这个布局，避免宽度来回跳。
+ */
+function diffLayout(): boolean {
+    return (
+        filter.follow &&
+        !!historyPath() &&
+        !selectedStash &&
+        selected.length > 0 &&
+        selected[0] !== kUncommitted &&
+        !showAllFiles
+    );
+}
+
+/** 内嵌对比的文件：这次提交 / 比较里与历史文件相关的唯一文件（没有或不止一个时显示文件列表） */
+function inlineDiffFile(): ChangedFile | undefined {
+    const d = details;
+    if (!d || !diffLayout() || d.hashes.join() !== selected.join()) {
+        return undefined;
+    }
+    const related = d.files.filter((f) => isRelated(f, d));
+    return related.length === 1 ? related[0] : undefined;
+}
+
+/** 在编辑器里打开内嵌对比对应的完整 diff；当前不是内嵌对比时返回 false */
+function openInlineDiffInEditor(): boolean {
+    const f = inlineDiffFile();
+    if (!f || !details) {
+        return false;
+    }
+    post({ type: "openDiff", from: details.from, to: details.to, file: f });
+    return true;
+}
+
+/** 已应用的样式条数。扩展端的样式表同一主题下只追加，较旧（更短）的快照不能覆盖较新的 */
+let hlStylesApplied = 0;
+
+/** 语法高亮的样式表：扩展端给的样式下标 → CSS 声明，生成 .diff .hlN 规则 */
+function applyHighlightStyles(styles: string[]): void {
+    if (styles.length <= hlStylesApplied) {
+        return;
+    }
+    hlStylesApplied = styles.length;
+    let el = document.getElementById("hl-styles");
+    if (!el) {
+        el = document.createElement("style");
+        el.id = "hl-styles";
+        document.head.appendChild(el);
+    }
+    el.textContent = styles.map((css, i) => `.diff .hl${i}{${css}}`).join("\n");
+}
+
+function diffKeyOf(d: DetailsPayload, f: ChangedFile): string {
+    return `${current}|${fileKey(d, f)}|${f.oldPath ?? ""}`;
+}
+
+/** 不换行时左右两侧各自的横向偏移（像素）；合并视图只用 r。换版本时归零 */
+let diffScrollX = { l: 0, r: 0 };
+let diffResizeObserver: ResizeObserver | undefined;
+
+/**
+ * 不换行时的横向滚动：单元格裁掉超出部分，内容按 CSS 变量平移（左侧 --sxl，右侧 / 合并视图 --sxr）。
+ * 底部滚动条并排时左右各一条、宽度与两侧对齐，拖动时各自滚动；Shift + 滚轮、触控板横向滑动时两侧一起滚动。
+ * 面板宽度变化时重新计算滚动范围。
+ */
+function setupDiffHScroll(el: HTMLElement): void {
+    diffResizeObserver?.disconnect();
+    diffResizeObserver = undefined;
+    const body = el.querySelector<HTMLElement>(".diff-body");
+    const bar = el.querySelector<HTMLElement>(".diff-hscroll");
+    const grid = body?.querySelector<HTMLElement>(".diff");
+    if (!body || !bar || !grid) {
+        return;
+    }
+    const split = grid.classList.contains("split");
+    const sides = {
+        l: split ? bar.querySelector<HTMLElement>(".hs-l") : null,
+        r: bar.querySelector<HTMLElement>(".hs-r")!,
+    };
+    if (!split) {
+        sides.l?.remove();
+    }
+    const apply = (side: "l" | "r", x: number) => {
+        diffScrollX[side] = x;
+        grid.style.setProperty(side === "l" ? "--sxl" : "--sxr", `${x}px`);
+    };
+    const measure = () => {
+        // 按偏移为 0 量出每一侧最长一行超出单元格的宽度
+        grid.style.setProperty("--sxl", "0px");
+        grid.style.setProperty("--sxr", "0px");
+        const overflow = { l: 0, r: 0 };
+        grid.querySelectorAll<HTMLElement>(".dc").forEach((c) => {
+            const side = c.classList.contains("left") ? "l" : "r";
+            overflow[side] = Math.max(overflow[side], c.scrollWidth - c.clientWidth);
+        });
+        bar.classList.toggle("hidden", overflow.l <= 0 && overflow.r <= 0);
+        if (sides.l) {
+            // 左侧滚动条与左半边（行号 + 内容）同宽
+            const leftCell = grid.querySelector<HTMLElement>(".dc.left");
+            const width = leftCell ? leftCell.getBoundingClientRect().right - grid.getBoundingClientRect().left : grid.clientWidth / 2;
+            sides.l.style.width = `${width}px`;
+        }
+        for (const side of ["l", "r"] as const) {
+            const hs = sides[side];
+            if (!hs) {
+                continue;
+            }
+            const o = Math.max(0, overflow[side]);
+            (hs.firstElementChild as HTMLElement).style.width = `${hs.clientWidth + o}px`;
+            hs.scrollLeft = Math.min(diffScrollX[side], o);
+            apply(side, hs.scrollLeft);
+        }
+    };
+    for (const side of ["l", "r"] as const) {
+        const hs = sides[side];
+        hs?.addEventListener("scroll", () => apply(side, hs.scrollLeft));
+    }
+    body.addEventListener(
+        "wheel",
+        (e) => {
+            const dx = e.deltaX || (e.shiftKey ? e.deltaY : 0);
+            if (!dx || bar.classList.contains("hidden")) {
+                return;
+            }
+            // 滚轮 / 触控板：两侧一起滚动同样的距离（各自按自己的范围截住）；拖动底部滚动条时才单独滚一侧
+            for (const hs of [sides.l, sides.r]) {
+                if (hs) {
+                    hs.scrollLeft += dx;
+                }
+            }
+            e.preventDefault();
+        },
+        { passive: false }
+    );
+    let frame = 0;
+    diffResizeObserver = new ResizeObserver(() => {
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(measure);
+    });
+    diffResizeObserver.observe(body);
+    measure();
+}
+
+function renderInlineDiff(el: HTMLElement, d: DetailsPayload, f: ChangedFile): void {
+    const key = diffKeyOf(d, f);
+    const diff = diffCache.get(key) ?? (diffError?.key === key ? diffError.diff : undefined);
+    if (!diff && diffPending !== key) {
+        diffPending = key;
+        post({ type: "loadFileDiff", key, from: d.from, to: d.to, file: f });
+    }
+    const fresh = key !== diffShownKey;
+    const prevBody = el.querySelector<HTMLElement>(".diff-body");
+    const keepScroll = !fresh && prevBody ? prevBody.scrollTop : undefined;
+    if (fresh) {
+        diffExpanded = new Set();
+        diffScrollX = { l: 0, r: 0 };
+    }
+    diffShownKey = diff ? key : undefined;
+    // 新增 / 删除的文件只有一侧有内容，并排时另一半全是占位，改用单栏
+    const wholeFile = f.status === "A" || f.status === "D";
+    const mode: DiffMode = wholeFile ? "unified" : ui.diffMode;
+
+    const short = (h: string) => (h === kEmptyTree ? "（无）" : `<a data-goto="${h}">${h.slice(0, 8)}</a>`);
+    const name = f.path.slice(f.path.lastIndexOf("/") + 1);
+    const stats = diff && !diff.binary && !diff.tooLarge && !diff.error ? diffStats(diff) : undefined;
+    const openLink = `<a data-open-diff title="在编辑器里打开完整 diff（双击提交或按 Enter 也可以）">在编辑器中打开</a>`;
+    const header =
+        `<div class="diff-header">` +
+        `<span class="diff-title s-${f.status}" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
+        `<span class="f-status">${f.status}</span> <span class="f-name">${esc(name)}</span>` +
+        (f.oldPath ? ` <span class="dim">← ${esc(f.oldPath.slice(f.oldPath.lastIndexOf("/") + 1))}</span>` : "") +
+        ` <span class="dim">${short(d.from)} → ${short(d.to)}</span>` +
+        (stats ? ` <span class="diff-stat-add">+${stats.added}</span> <span class="diff-stat-del">−${stats.removed}</span>` : "") +
+        `</span><span class="diff-actions">` +
+        (wholeFile
+            ? ""
+            : `<span class="files-mode" title="对比方式"><a data-diff-mode="split" class="${ui.diffMode === "split" ? "active" : ""}">并排</a>` +
+              `<a data-diff-mode="unified" class="${ui.diffMode === "unified" ? "active" : ""}">合并</a></span>`) +
+        `<span class="files-mode"><a data-diff-wrap class="${ui.diffWrap ? "active" : ""}" title="${ui.diffWrap ? "长行自动换行（点击改为横向滚动）" : "长行不换行，横向滚动（Shift + 滚轮）；点击改为自动换行"}">换行</a></span>` +
+        `<a data-diff-expand-all title="${diffExpandAll ? "只显示改动处附近的行" : "显示整个文件"}">${diffExpandAll ? "折叠未改动" : "展开全部"}</a>` +
+        openLink +
+        (d.files.length > 1 ? `<a data-toggle-files title="列出这次${d.hashes.length === 2 ? "比较" : "提交"}改动的全部文件">全部 ${d.files.length} 个文件</a>` : "") +
+        `</span></div>`;
+
+    let body: string;
+    if (!diff) {
+        body = `<div class="empty-details dim">加载中…</div>`;
+    } else if (diff.error) {
+        body = `<div class="empty-details"><span class="conflict-text">读取差异失败：${esc(diff.error)}</span><br>${openLink}</div>`;
+    } else if (diff.binary) {
+        body = `<div class="empty-details dim">二进制文件，无法在这里显示差异。${openLink}</div>`;
+    } else if (diff.tooLarge) {
+        body = `<div class="empty-details dim">文件太大，不在面板里显示差异。${openLink}</div>`;
+    } else {
+        const note = stats && !stats.added && !stats.removed ? `<div class="diff-note dim">文件内容没有变化（可能只改了文件权限）。</div>` : "";
+        body = note + renderDiff(diff, mode, diffExpanded, diffExpandAll, ui.diffWrap);
+    }
+    const hscroll =
+        diff && !ui.diffWrap ? `<div class="diff-hscroll hidden"><div class="hs-l"><div></div></div><div class="hs-r"><div></div></div></div>` : "";
+
+    let footer = "";
+    if (d.commit) {
+        const c = d.commit;
+        const subject = c.body.split("\n")[0];
+        footer =
+            `<div class="diff-commit" title="${esc(c.body)}"><span class="subject">${esc(subject)}</span>` +
+            `<span class="dim"> · <a data-copy="${c.hash}" title="点击复制完整哈希">${c.hash.slice(0, 8)}</a> · ${esc(c.author)} · ${formatDate(c.authorDate, true)}</span></div>`;
+    }
+
+    el.innerHTML = `${header}<div class="diff-body">${body}</div>${hscroll}${footer}`;
+    const bodyEl = el.querySelector<HTMLElement>(".diff-body")!;
+    setupDiffHScroll(el);
+    if (keepScroll !== undefined) {
+        bodyEl.scrollTop = keepScroll;
+    } else if (diff) {
+        // 换了版本：滚到第一处改动，留出上方几行上下文
+        const first = bodyEl.querySelector<HTMLElement>(".dc.del, .dc.add");
+        if (first) {
+            bodyEl.scrollTop = Math.max(0, first.offsetTop - bodyEl.clientHeight / 3);
+        }
+    }
+}
+
+function renderDetails(): void {
+    const el = $("details");
+    applyPaneWidths();
+    if (!selected.length) {
+        el.innerHTML = `<div class="empty-details dim">选择一个提交查看改动；Ctrl 点击第二个提交可比较两者。</div>`;
+        return;
+    }
+    if (!details || details.hashes.join() !== selected.join()) {
+        el.innerHTML = `<div class="empty-details dim">加载中…</div>`;
+        return;
+    }
+    const diffFile = inlineDiffFile();
+    if (diffFile) {
+        renderInlineDiff(el, details, diffFile);
+        return;
+    }
+    diffShownKey = undefined;
+    diffResizeObserver?.disconnect();
+    const d = details;
+    const related = (f: ChangedFile) => isRelated(f, d);
+    const stash = findStash(selectedStash);
+    // 文件/文件夹历史：默认只列出相关文件，可切换显示全部
+    const filtering = !!historyPath() && d.to !== kWorkingTree && !stash;
+    const relatedFiles = filtering ? d.files.filter(related) : d.files;
+    const shownFiles = filtering && !showAllFiles ? relatedFiles : d.files;
+    const lines: string[] = [];
+    /** 一行文件；平铺模式在文件名后用灰字显示所在目录 */
+    const fileLine = (f: ChangedFile, paddingLeft: number, showDir: boolean) => {
+        const idx = d.files.indexOf(f);
+        const slash = f.path.lastIndexOf("/");
+        const name = f.path.slice(slash + 1);
+        const dir = showDir && slash > 0 ? f.path.slice(0, slash) : "";
+        const letter = f.untracked ? "?" : f.status;
+        const statusTitle = f.untracked ? "未跟踪的新文件" : f.status === "U" ? "冲突，单击打开解决" : kStatusText[f.status] ?? f.status;
+        return (
+            `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
+            `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
+            (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
+            (f.oldPath ? `<span class="dim f-old">← ${esc(f.oldPath)}</span>` : "") +
+            `</div>`
+        );
+    };
+    if (ui.flatFiles) {
+        for (const f of [...shownFiles].sort((a, b) => a.path.localeCompare(b.path))) {
+            lines.push(fileLine(f, 8, true));
+        }
+    } else {
+        const walk = (node: DirNode, depth: number) => {
+            for (const dir of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+                const collapsed = collapsedDirs.has(dir.path);
+                lines.push(`<div class="f-item dir" data-dir="${esc(dir.path)}" style="padding-left:${6 + depth * 14}px"><span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="f-name">${esc(dir.name)}</span></div>`);
+                if (!collapsed) {
+                    walk(dir, depth + 1);
+                }
+            }
+            for (const f of [...node.files].sort((a, b) => a.path.localeCompare(b.path))) {
+                lines.push(fileLine(f, 20 + depth * 14, false));
+            }
+        };
+        walk(buildFileTree(shownFiles), 0);
+    }
+
+    const conflicts = d.files.filter((f) => f.status === "U").length;
+    const header =
+        d.to === kWorkingTree
+            ? `未提交的改动，${d.files.length} 个文件${conflicts ? `，<span class="conflict-text">${conflicts} 个冲突</span>` : ""}<span class="dim">（对比 HEAD）</span>`
+            : stash
+              ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
+              : d.hashes.length === 2
+                ? `比较 <a data-goto="${d.from}">${d.from.slice(0, 8)}</a> → <a data-goto="${d.to}">${d.to.slice(0, 8)}</a>，${d.files.length} 个文件`
+                : `${d.files.length} 个文件${d.commit && d.commit.parents.length > 1 ? `<span class="dim">（对比第一个父提交）</span>` : ""}`;
+    const base = historyPath();
+    const name = esc(base.slice(base.lastIndexOf("/") + 1));
+    const compareText = d.hashes.length === 2 ? `比较 <a data-goto="${d.from}">${d.from.slice(0, 8)}</a> → <a data-goto="${d.to}">${d.to.slice(0, 8)}</a>，` : "";
+    const filesHeader =
+        !filtering || (!showAllFiles && relatedFiles.length === d.files.length)
+            ? header
+            : showAllFiles
+              ? `${header}<a class="files-toggle" data-toggle-files title="只列出与 ${esc(base)} 相关的文件">只看 ${name}</a>`
+              : `${compareText}${name}：${relatedFiles.length} 个文件<a class="files-toggle" data-toggle-files title="同时列出这次${d.hashes.length === 2 ? "比较" : "提交"}改动的其他文件">显示全部 ${d.files.length} 个</a>`;
+    const emptyText = filtering && !showAllFiles && d.files.length ? `没有改动 ${esc(base)}` : "没有文件改动";
+
+    let info = "";
+    if (d.to === kWorkingTree) {
+        info = `
+<div class="commit-info">
+  <div class="dim">单击文件查看与 HEAD 的差异${conflicts ? "；冲突文件（U）单击直接打开，用编辑器里的冲突标记或合并编辑器解决" : ""}。右键这一行可 Stash 或丢弃改动。</div>
+</div>`;
+    } else if (stash) {
+        const { text, branch } = stashText(stash);
+        info = `
+<div class="commit-info">
+  <div class="subject">${esc(text)}</div>
+  <div class="kv"><span class="k">名称</span><span class="v mono"><a data-copy="${esc(stash.ref)}" title="点击复制">${esc(stash.ref)}</a></span></div>
+  <div class="kv"><span class="k">时间</span><span class="v">${formatDate(stash.date, true)}</span></div>
+  ${branch ? `<div class="kv"><span class="k">分支</span><span class="v">${esc(branch)}</span></div>` : ""}
+  <div class="kv"><span class="k">基于</span><span class="v mono"><a data-goto="${stash.base}">${stash.base.slice(0, 8)}</a></span></div>
+  <div class="stash-actions">
+    <button class="text-btn primary" data-stash-act="pop" title="应用后删除这条 stash">恢复（Pop）</button>
+    <button class="text-btn" data-stash-act="apply" title="应用，保留这条 stash">应用（Apply）</button>
+    <button class="text-btn danger" data-stash-act="drop">删除…</button>
+  </div>
+</div>`;
+    } else if (d.commit) {
+        const c = d.commit;
+        const [subject, ...rest] = c.body.split("\n");
+        const body = rest.join("\n").trim();
+        const sameCommitter = c.committer === c.author && c.committerEmail === c.email;
+        const contained =
+            containedIn && containedIn.hash === c.hash
+                ? containedIn.branches.length
+                    ? `<div class="kv"><span class="k">分支</span><span class="v">${containedIn.branches
+                          .slice(0, 12)
+                          .map((b) => `<span class="label ${refs?.local.some((l) => l.name === b) ? "local" : "remote"}">${esc(b)}</span>`)
+                          .join("")}${containedIn.branches.length > 12 ? `<span class="dim"> 等 ${containedIn.branches.length} 个</span>` : ""}</span></div>`
+                    : `<div class="kv"><span class="k">分支</span><span class="v dim">不在任何分支上</span></div>`
+                : `<div class="kv"><span class="k">分支</span><span class="v dim">查询中…</span></div>`;
+        info = `
+<div class="commit-info">
+  <div class="subject">${esc(subject)}</div>
+  ${body ? `<pre class="body">${esc(body)}</pre>` : ""}
+  <div class="kv"><span class="k">提交</span><span class="v mono"><a data-copy="${c.hash}" title="点击复制">${c.hash}</a></span></div>
+  <div class="kv"><span class="k">作者</span><span class="v">${esc(c.author)} &lt;${esc(c.email)}&gt;，${formatDate(c.authorDate, true)}</span></div>
+  ${sameCommitter && c.commitDate === c.authorDate ? "" : `<div class="kv"><span class="k">提交者</span><span class="v">${esc(c.committer)}，${formatDate(c.commitDate, true)}</span></div>`}
+  ${c.parents.length ? `<div class="kv"><span class="k">父提交</span><span class="v mono">${c.parents.map((p) => `<a data-goto="${p}">${p.slice(0, 8)}</a>`).join(" ")}</span></div>` : ""}
+  ${contained}
+</div>`;
+    }
+
+    el.innerHTML = `
+<div class="files-header"><span class="files-title">${filesHeader}</span><span class="files-mode" title="改动文件的显示方式">` +
+        `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
+        `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>
+<div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
+${info}`;
+    el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
+}
+
+function fileFromEvent(e: MouseEvent): ChangedFile | undefined {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-f]");
+    return el && details ? details.files[Number(el.dataset.f)] : undefined;
+}
+
+function onDetailsClick(e: MouseEvent): void {
+    const target = e.target as HTMLElement;
+    const goto = target.closest<HTMLElement>("[data-goto]");
+    if (goto) {
+        revealCommit(goto.dataset.goto!);
+        return;
+    }
+    const cp = target.closest<HTMLElement>("[data-copy]");
+    if (cp) {
+        copy(cp.dataset.copy!);
+        return;
+    }
+    const mode = target.closest<HTMLElement>("[data-files-mode]");
+    if (mode) {
+        const flat = mode.dataset.filesMode === "flat";
+        if (e.type === "click" && flat !== ui.flatFiles) {
+            ui.flatFiles = flat;
+            saveUi();
+            renderDetails();
+        }
+        return;
+    }
+    if (target.closest("[data-toggle-files]")) {
+        if (e.type === "click") {
+            showAllFiles = !showAllFiles;
+            renderDetails();
+        }
+        return;
+    }
+    // 内嵌对比
+    const diffMode = target.closest<HTMLElement>("[data-diff-mode]");
+    if (diffMode) {
+        const mode = diffMode.dataset.diffMode as DiffMode;
+        if (e.type === "click" && mode !== ui.diffMode) {
+            ui.diffMode = mode;
+            saveUi();
+            renderDetails();
+        }
+        return;
+    }
+    if (target.closest("[data-diff-wrap]")) {
+        if (e.type === "click") {
+            ui.diffWrap = !ui.diffWrap;
+            saveUi();
+            renderDetails();
+        }
+        return;
+    }
+    if (target.closest("[data-diff-expand-all]")) {
+        if (e.type === "click") {
+            diffExpandAll = !diffExpandAll;
+            renderDetails();
+        }
+        return;
+    }
+    const gap = target.closest<HTMLElement>("[data-gap]");
+    if (gap) {
+        if (e.type === "click") {
+            diffExpanded.add(Number(gap.dataset.gap));
+            renderDetails();
+        }
+        return;
+    }
+    if (target.closest("[data-open-diff]")) {
+        if (e.type === "click") {
+            openInlineDiffInEditor();
+        }
+        return;
+    }
+    const diffLine = target.closest<HTMLElement>("[data-nl]");
+    if (diffLine) {
+        // 双击某一行：打开工作区文件并定位到该行（行号按这一版计算，文件之后改过的话会有偏差）
+        if (e.type === "dblclick") {
+            post({ type: "openWorkingFile", path: historyPath(), line: Number(diffLine.dataset.nl) });
+        }
+        return;
+    }
+    const stashAct = target.closest<HTMLElement>("[data-stash-act]");
+    if (stashAct) {
+        const s = findStash(selectedStash);
+        if (s && e.type === "click") {
+            post({ type: "stashAction", action: stashAct.dataset.stashAct as StashAction, ref: s.ref, hash: s.hash });
+        }
+        return;
+    }
+    const dir = target.closest<HTMLElement>("[data-dir]");
+    if (dir && e.type === "click") {
+        const p = dir.dataset.dir!;
+        if (collapsedDirs.has(p)) {
+            collapsedDirs.delete(p);
+        } else {
+            collapsedDirs.add(p);
+        }
+        renderDetails();
+        return;
+    }
+    const file = fileFromEvent(e);
+    if (file && details && e.type === "click") {
+        $("details").querySelectorAll(".f-item.focused").forEach((n) => n.classList.remove("focused"));
+        target.closest(".f-item")?.classList.add("focused");
+        focusedFile = fileKey(details, file);
+        post({ type: "openDiff", from: details.from, to: details.to, file });
+    }
+}
+
+function onDetailsContext(e: MouseEvent): void {
+    const file = fileFromEvent(e);
+    if (!file || !details) {
+        return;
+    }
+    e.preventDefault();
+    const d = details;
+    showMenu(e.clientX, e.clientY, [
+        { label: "显示差异", run: () => post({ type: "openDiff", from: d.from, to: d.to, file }) },
+        { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: workingPathOf(file, d) }), disabled: file.status === "D" },
+        {
+            label: "与本地版本比较",
+            run: () => post({ type: "compareWithWorking", ref: file.rightRef ?? d.to, path: file.path, workingPath: workingPathOf(file, d) }),
+            disabled: file.status === "D" || d.to === kWorkingTree,
+        },
+        {
+            label: "本地文件与分支比较…",
+            run: () => post({ type: "compareWithBranch", path: workingPathOf(file, d) }),
+            disabled: file.status === "D",
+        },
+        "-",
+        { label: "只看此文件的历史", run: () => {
+            filter.path = file.path;
+            filter.follow = true;
+            syncFilterInputs();
+            reloadLog(true);
+        } },
+        { label: "复制相对路径", run: () => copy(file.path) },
+    ]);
+}
+
+// ------------------------------------------------------------------ 消息
+
+window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
+    const m = event.data;
+    switch (m.type) {
+        case "state": {
+            const changed = m.current !== current;
+            repos = m.repos;
+            current = m.current;
+            pinned = m.pinned;
+            renderToolbar();
+            if (changed) {
+                refs = undefined;
+                filter = emptyFilter();
+                syncFilterInputs();
+                ($("branch-search") as HTMLInputElement).value = "";
+                commits = [];
+                rows = [];
+                indexOf = new Map();
+                hasMore = false;
+                loading = !!current;
+                hasWorkingRow = false;
+                selected = [];
+                selectedStash = undefined;
+                details = undefined;
+                labels = new Map();
+                $("log-scroll").scrollTop = 0;
+                renderBranches();
+                renderRows();
+                renderDetails();
+            }
+            return;
+        }
+        case "refs":
+            if (m.root !== current) {
+                return;
+            }
+            refs = m.refs;
+            // 被过滤的分支已不存在时去掉
+            if (filter.branches.length) {
+                const names = new Set([
+                    ...refs.local.map((b) => b.name),
+                    ...refs.remote.map((b) => b.name),
+                    ...refs.tags.map((t) => t.name),
+                    "HEAD",
+                ]);
+                const kept = filter.branches.filter((b) => b.includes("..") || names.has(b));
+                if (kept.length !== filter.branches.length) {
+                    filter.branches = kept;
+                    renderBranchChip();
+                }
+            }
+            if (selectedStash && !findStash(selectedStash)) {
+                // 选中的 stash 已被恢复或删除
+                selectedStash = undefined;
+                selected = [];
+                details = undefined;
+                renderDetails();
+            } else if (selected[0] === kUncommitted) {
+                // 改动列表可能变了，重新加载
+                requestDetails();
+            }
+            rebuildLabels();
+            renderBranches();
+            renderBanner();
+            renderToolbar();
+            reloadLog(false);
+            return;
+        case "log":
+            onLog(m);
+            return;
+        case "details":
+            if (m.root === current && m.payload.hashes.join() === selected.join()) {
+                details = m.payload;
+                renderDetails();
+                if (pendingEditorDiff && selected.length === 1 && selected[0] === pendingEditorDiff) {
+                    pendingEditorDiff = undefined;
+                    openInlineDiffInEditor();
+                }
+            }
+            return;
+        case "highlightReset":
+            // 换了颜色主题：已缓存的差异带的是旧配色，全部丢掉，当前显示的重新取
+            diffCache.clear();
+            diffError = undefined;
+            diffPending = undefined;
+            hlStylesApplied = 0;
+            renderDetails();
+            return;
+        case "fileDiff": {
+            if (m.root !== current) {
+                return;
+            }
+            if (diffPending === m.key) {
+                diffPending = undefined;
+            }
+            if (m.diff.hlStyles) {
+                applyHighlightStyles(m.diff.hlStyles);
+            }
+            if (m.diff.error) {
+                diffError = { key: m.key, diff: m.diff };
+            } else {
+                diffCache.set(m.key, m.diff);
+                // 只留最近的一些，避免长时间浏览后占用过多内存
+                if (diffCache.size > 50) {
+                    diffCache.delete(diffCache.keys().next().value!);
+                }
+            }
+            const f = inlineDiffFile();
+            if (f && details && diffKeyOf(details, f) === m.key) {
+                renderDetails();
+            }
+            return;
+        }
+        case "containedIn":
+            if (m.root === current) {
+                containedIn = { hash: m.hash, branches: m.branches };
+                renderDetails();
+            }
+            return;
+        case "showHistory":
+            if (m.root !== current) {
+                return;
+            }
+            filter = emptyFilter();
+            filter.path = m.path;
+            filter.follow = m.follow && !!m.path;
+            syncFilterInputs();
+            selected = [];
+            selectedStash = undefined;
+            renderBranches();
+            details = undefined;
+            renderDetails();
+            autoSelectFirst = !!m.path;
+            reloadLog(true);
+            return;
+        case "filterBranches":
+            setBranchFilter(m.branches);
+            return;
+        case "error":
+            loading = false;
+            $("progress").classList.remove("on");
+            toast(m.message);
+            renderRows();
+            return;
+        case "busy":
+            $("progress").classList.toggle("on", m.busy);
+            return;
+    }
+});
+
+buildShell();
+renderToolbar();
+renderBranchChip();
+renderBranches();
+renderDetails();
+post({ type: "ready" });

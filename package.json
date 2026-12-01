@@ -1,0 +1,218 @@
+{
+  "name": "git-panel",
+  "displayName": "Git Panel（WebStorm 风格）",
+  "description": "仿 WebStorm 的 Git Log 工具窗口：自动跟随当前仓库、分支树、提交图、提交详情与常用分支/提交操作。",
+  "version": "0.5.6",
+  "publisher": "local",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/ext/extension/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "gitPanel",
+          "title": "Git",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "gitPanel": [
+        {
+          "type": "webview",
+          "id": "gitPanel.log",
+          "name": "Log"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "gitPanel.showLog",
+        "title": "显示 Git 日志",
+        "category": "Git Panel"
+      },
+      {
+        "command": "gitPanel.showHistory",
+        "title": "显示 Git 历史",
+        "category": "Git Panel",
+        "icon": "$(history)"
+      },
+      {
+        "command": "gitPanel.toggleHistory",
+        "title": "切换 Git 历史面板（当前文件）",
+        "category": "Git Panel",
+        "icon": "$(history)"
+      },
+      {
+        "command": "gitPanel.compareChanges",
+        "title": "对比当前文件改动",
+        "category": "Git Panel",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "gitPanel.revertFile",
+        "title": "回滚当前文件改动",
+        "category": "Git Panel",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "gitPanel.stash",
+        "title": "Stash 改动…",
+        "category": "Git Panel",
+        "icon": "$(archive)"
+      },
+      {
+        "command": "gitPanel.continueOperation",
+        "title": "继续合并 / 变基 / Cherry-pick",
+        "category": "Git Panel"
+      },
+      {
+        "command": "gitPanel.abortOperation",
+        "title": "中止合并 / 变基 / Cherry-pick",
+        "category": "Git Panel"
+      },
+      {
+        "command": "gitPanel.branches",
+        "title": "分支…",
+        "category": "Git Panel"
+      },
+      {
+        "command": "gitPanel.refresh",
+        "title": "刷新",
+        "category": "Git Panel"
+      },
+      {
+        "command": "gitPanel.openWorkingFile",
+        "title": "打开工作区文件（可编辑）",
+        "category": "Git Panel",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "gitPanel.compareWithBranch",
+        "title": "与分支比较…",
+        "category": "Git Panel",
+        "icon": "$(git-compare)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "gitPanel.showHistory",
+          "when": "resourceScheme == file",
+          "group": "navigation@99"
+        },
+        {
+          "command": "gitPanel.openWorkingFile",
+          "when": "resourceScheme == gitpanel-rev",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "gitPanel.openWorkingFile",
+          "when": "resourceScheme == gitpanel-rev"
+        },
+        {
+          "command": "gitPanel.compareWithBranch",
+          "when": "resourceScheme == file || resourceScheme == gitpanel-rev"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "gitPanel.showHistory",
+          "when": "resourceScheme == file",
+          "group": "3_git@1"
+        },
+        {
+          "command": "gitPanel.compareWithBranch",
+          "when": "resourceScheme == file",
+          "group": "3_git@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "gitPanel.compareWithBranch",
+          "when": "resourceScheme == file",
+          "group": "9_git@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "gitPanel.showHistory",
+          "when": "resourceScheme == file",
+          "group": "7_modification@99"
+        },
+        {
+          "command": "gitPanel.compareWithBranch",
+          "when": "resourceScheme == file && !explorerResourceIsFolder",
+          "group": "7_modification@100"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "gitPanel.showLog",
+        "key": "alt+9"
+      },
+      {
+        "command": "gitPanel.openWorkingFile",
+        "key": "f4",
+        "when": "resourceScheme == gitpanel-rev"
+      }
+    ],
+    "configuration": {
+      "title": "Git Panel",
+      "properties": {
+        "gitPanel.followActiveEditor": {
+          "type": "boolean",
+          "default": true,
+          "description": "切换编辑器时，自动切到当前文件所在的仓库。"
+        },
+        "gitPanel.followScmSelection": {
+          "type": "boolean",
+          "default": true,
+          "description": "在「源代码管理 → 存储库」列表选中仓库时，自动切到该仓库。"
+        },
+        "gitPanel.pageSize": {
+          "type": "number",
+          "default": 300,
+          "minimum": 50,
+          "description": "Log 每页加载的提交数。"
+        },
+        "gitPanel.showStatusBarBranch": {
+          "type": "boolean",
+          "default": true,
+          "description": "在状态栏显示当前仓库分支，点击打开分支弹窗。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p tsconfig.ext.json && tsc -p tsconfig.web.json",
+    "watch": "tsc -p tsconfig.ext.json -w",
+    "package": "npm run compile && vsce package --allow-missing-repository --skip-license -o git-panel.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.10",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.2.1",
+    "typescript": "^5.6.3"
+  },
+  "dependencies": {
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.0"
+  }
+}

@@ -1,0 +1,1122 @@
+/* Git Panel Log 视图。颜色全部取 VS Code 主题变量，跟随明暗主题。 */
+
+:root {
+    --row-h: 22px;
+    --border: var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+    --dim: var(--vscode-descriptionForeground);
+    --hover: var(--vscode-list-hoverBackground);
+    --sel-bg: var(--vscode-list-inactiveSelectionBackground);
+    --sel-fg: var(--vscode-list-inactiveSelectionForeground, inherit);
+    --sel-active-bg: var(--vscode-list-activeSelectionBackground);
+    --sel-active-fg: var(--vscode-list-activeSelectionForeground);
+    --g0: var(--vscode-charts-blue, #3794ff);
+    --g1: var(--vscode-charts-green, #89d185);
+    --g2: var(--vscode-charts-orange, #d18616);
+    --g3: var(--vscode-charts-purple, #b180d7);
+    --g4: var(--vscode-charts-red, #f14c4c);
+    --g5: var(--vscode-charts-yellow, #cca700);
+    --g6: var(--vscode-terminal-ansiCyan, #29b8db);
+    --g7: var(--vscode-terminal-ansiMagenta, #bc3fbc);
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+}
+
+body {
+    background: var(--vscode-panel-background, var(--vscode-editor-background));
+    color: var(--vscode-foreground);
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size);
+    user-select: none;
+}
+
+#app {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+
+.hidden {
+    display: none !important;
+}
+
+.dim {
+    color: var(--dim);
+}
+
+.pad {
+    padding: 6px 10px;
+}
+
+.mono {
+    font-family: var(--vscode-editor-font-family);
+}
+
+a {
+    color: var(--vscode-textLink-foreground);
+    cursor: pointer;
+    text-decoration: none;
+}
+
+a:hover {
+    text-decoration: underline;
+}
+
+/* ---------------------------------------------------------------- 工具栏 */
+
+.toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.toolbar input,
+.toolbar select,
+#branch-search {
+    height: 22px;
+    background: var(--vscode-input-background);
+    color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, transparent);
+    border-radius: 2px;
+    padding: 0 5px;
+    font: inherit;
+    outline: none;
+}
+
+.toolbar input:focus,
+.toolbar select:focus,
+#branch-search:focus {
+    border-color: var(--vscode-focusBorder);
+}
+
+.toolbar select {
+    background: var(--vscode-dropdown-background);
+    color: var(--vscode-dropdown-foreground);
+    border-color: var(--vscode-dropdown-border, transparent);
+    max-width: 200px;
+    font-weight: 600;
+}
+
+#f-text {
+    width: 170px;
+}
+
+#f-author {
+    width: 110px;
+}
+
+#f-path {
+    width: 170px;
+}
+
+.toolbar input[type="date"] {
+    width: 118px;
+    color-scheme: light dark;
+}
+
+.tb-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    margin: 0 2px;
+}
+
+button {
+    font: inherit;
+    color: var(--vscode-foreground);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    height: 22px;
+    cursor: pointer;
+}
+
+button:hover {
+    background: var(--vscode-toolbar-hoverBackground, var(--hover));
+}
+
+.icon-btn {
+    width: 24px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+}
+
+.icon-btn.on {
+    color: var(--vscode-textLink-foreground);
+    background: var(--vscode-toolbar-activeBackground, var(--hover));
+}
+
+.text-btn {
+    padding: 0 8px;
+}
+
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    color: var(--dim);
+    max-width: 260px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.chip.active {
+    color: var(--vscode-foreground);
+    border-color: var(--vscode-focusBorder);
+}
+
+/* 芯片里可截断的文字；× 和前缀标签固定不缩 */
+.chip-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 从左边截断（路径保留末尾的文件名） */
+.chip-text.start {
+    direction: rtl;
+    text-align: left;
+}
+
+.chip-label,
+.chip-x {
+    flex-shrink: 0;
+}
+
+.chip-x {
+    cursor: pointer;
+    font-weight: bold;
+    padding: 0 2px;
+}
+
+.chip-x:hover {
+    color: var(--vscode-errorForeground);
+}
+
+.progress {
+    height: 2px;
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+}
+
+.progress.on::after {
+    content: "";
+    position: absolute;
+    left: -30%;
+    width: 30%;
+    height: 100%;
+    background: var(--vscode-progressBar-background);
+    animation: slide 1s linear infinite;
+}
+
+@keyframes slide {
+    to {
+        left: 100%;
+    }
+}
+
+/* ---------------------------------------------------------------- 进行中的合并 / 变基 */
+
+.op-banner {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 16%, transparent);
+}
+
+.op-icon {
+    color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.op-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.text-btn.primary {
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+}
+
+.text-btn.primary:hover {
+    background: var(--vscode-button-hoverBackground);
+}
+
+.text-btn.danger {
+    color: var(--vscode-errorForeground);
+}
+
+/* ---------------------------------------------------------------- 三栏 */
+
+.main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+}
+
+.pane {
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.branches,
+.details {
+    flex-shrink: 0;
+}
+
+.log {
+    flex: 1;
+    position: relative;
+}
+
+.splitter {
+    width: 4px;
+    flex-shrink: 0;
+    cursor: col-resize;
+    border-left: 1px solid var(--border);
+}
+
+.splitter:hover,
+.splitter.active {
+    background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
+}
+
+/* ---------------------------------------------------------------- 分支树 */
+
+#branch-search {
+    margin: 4px 6px;
+    flex-shrink: 0;
+}
+
+.tree {
+    flex: 1;
+    overflow: auto;
+    outline: none;
+}
+
+.t-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: var(--row-h);
+    padding-right: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.t-item:hover {
+    background: var(--hover);
+}
+
+.t-item.active {
+    background: var(--sel-active-bg);
+    color: var(--sel-active-fg);
+}
+
+.t-item.special {
+    padding-left: 8px;
+}
+
+.t-item.folder .t-label {
+    font-weight: 600;
+}
+
+.t-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+}
+
+.twisty {
+    width: 10px;
+    display: inline-block;
+    text-align: center;
+    color: var(--dim);
+}
+
+.b-icon {
+    width: 12px;
+    text-align: center;
+    color: var(--dim);
+    font-size: 11px;
+}
+
+.b-icon.current {
+    color: var(--g1);
+}
+
+.t-item.is-current .t-label {
+    font-weight: 600;
+}
+
+.count {
+    font-size: 0.9em;
+}
+
+.track {
+    font-size: 0.85em;
+    color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--g0));
+}
+
+.track.gone {
+    color: var(--vscode-gitDecoration-deletedResourceForeground, var(--g4));
+}
+
+.star {
+    color: var(--dim);
+    visibility: hidden;
+    font-size: 11px;
+}
+
+.t-item:hover .star,
+.star.on {
+    visibility: visible;
+}
+
+.star.on {
+    color: var(--g5);
+}
+
+.stash-branch {
+    font-size: 0.88em;
+    flex-shrink: 0;
+}
+
+.t-item.stash-item .b-icon {
+    color: var(--g6);
+}
+
+.t-item.tag-item .b-icon {
+    color: var(--g2);
+}
+
+/* ---------------------------------------------------------------- 提交列表 */
+
+.log-scroll {
+    flex: 1;
+    overflow: auto;
+    position: relative;
+    outline: none;
+}
+
+#log-spacer {
+    width: 1px;
+}
+
+#log-rows {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+}
+
+.row {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--row-h);
+    display: flex;
+    align-items: center;
+    padding-right: 6px;
+    white-space: nowrap;
+    cursor: default;
+}
+
+.row:hover {
+    background: var(--hover);
+}
+
+.row.selected {
+    background: var(--sel-bg);
+    color: var(--sel-fg);
+}
+
+.log-scroll:focus .row.selected {
+    background: var(--sel-active-bg);
+    color: var(--sel-active-fg);
+}
+
+.row.head .subject-text {
+    font-weight: 600;
+}
+
+/* 未提交的改动（伪行） */
+.row.working .subject-text {
+    font-style: italic;
+    color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--g0));
+}
+
+.row.working.selected .subject-text {
+    color: inherit;
+}
+
+.node.working {
+    fill: var(--vscode-panel-background, var(--vscode-editor-background));
+    stroke-width: 1.6;
+    stroke-dasharray: 2 1.5;
+}
+
+.conflict-badge {
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-style: normal;
+    font-size: 0.86em;
+    color: var(--vscode-errorForeground);
+    border: 1px solid color-mix(in srgb, var(--vscode-errorForeground) 55%, transparent);
+}
+
+.conflict-text {
+    color: var(--vscode-errorForeground);
+}
+
+.loading-row {
+    color: var(--dim);
+    padding-left: 12px;
+}
+
+.c-subject {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+}
+
+.graph {
+    flex-shrink: 0;
+    height: var(--row-h);
+    display: inline-flex;
+}
+
+.graph svg {
+    overflow: visible;
+}
+
+.graph path {
+    fill: none;
+    stroke-width: 1.6;
+}
+
+.dot-gap {
+    width: 8px;
+    flex-shrink: 0;
+}
+
+.subject-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 1;
+    min-width: 40px;
+    padding-left: 2px;
+}
+
+.c-author {
+    width: 110px;
+    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-left: 10px;
+    color: var(--dim);
+}
+
+.c-date {
+    width: 130px;
+    flex-shrink: 0;
+    padding-left: 10px;
+    color: var(--dim);
+}
+
+.c-hash {
+    width: 72px;
+    flex-shrink: 0;
+    padding-left: 8px;
+    color: var(--dim);
+    font-family: var(--vscode-editor-font-family);
+    font-size: 0.92em;
+}
+
+.row.selected .c-author,
+.row.selected .c-date,
+.row.selected .c-hash {
+    color: inherit;
+}
+
+.g0 { stroke: var(--g0); }
+.g1 { stroke: var(--g1); }
+.g2 { stroke: var(--g2); }
+.g3 { stroke: var(--g3); }
+.g4 { stroke: var(--g4); }
+.g5 { stroke: var(--g5); }
+.g6 { stroke: var(--g6); }
+.g7 { stroke: var(--g7); }
+.f0 { fill: var(--g0); }
+.f1 { fill: var(--g1); }
+.f2 { fill: var(--g2); }
+.f3 { fill: var(--g3); }
+.f4 { fill: var(--g4); }
+.f5 { fill: var(--g5); }
+.f6 { fill: var(--g6); }
+.f7 { fill: var(--g7); }
+
+.node.head {
+    stroke: var(--vscode-foreground);
+    stroke-width: 1.5;
+}
+
+.labels {
+    display: inline-flex;
+    gap: 3px;
+    margin-left: auto;
+    padding-left: 8px;
+    flex-shrink: 0;
+    max-width: 55%;
+    overflow: hidden;
+}
+
+.label {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 0.86em;
+    line-height: 15px;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border: 1px solid transparent;
+}
+
+.label.local {
+    color: var(--g1);
+    border-color: color-mix(in srgb, var(--g1) 55%, transparent);
+    background: color-mix(in srgb, var(--g1) 12%, transparent);
+}
+
+.label.local.current,
+.label.head {
+    color: var(--g5);
+    border-color: color-mix(in srgb, var(--g5) 70%, transparent);
+    background: color-mix(in srgb, var(--g5) 15%, transparent);
+    font-weight: 600;
+}
+
+.label.remote {
+    color: var(--g3);
+    border-color: color-mix(in srgb, var(--g3) 55%, transparent);
+    background: color-mix(in srgb, var(--g3) 12%, transparent);
+}
+
+.label.tag {
+    color: var(--g2);
+    border-color: color-mix(in srgb, var(--g2) 55%, transparent);
+    background: color-mix(in srgb, var(--g2) 12%, transparent);
+}
+
+.label.tag,
+.label.stash {
+    cursor: pointer;
+}
+
+.label.stash {
+    color: var(--g6);
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--g6) 60%, transparent);
+    background: color-mix(in srgb, var(--g6) 10%, transparent);
+}
+
+.label.more {
+    color: var(--dim);
+    border-color: var(--border);
+}
+
+.empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    text-align: center;
+    color: var(--dim);
+    pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- 详情 */
+
+.details {
+    overflow: hidden;
+}
+
+.empty-details {
+    padding: 12px;
+}
+
+.files-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.files-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 改动文件显示方式：树形 / 平铺 */
+.files-mode {
+    display: inline-flex;
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+    font-size: 0.9em;
+}
+
+.files-mode a {
+    padding: 0 6px;
+    color: var(--dim);
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.files-mode a:hover {
+    background: var(--hover);
+}
+
+.files-mode a.active {
+    background: var(--sel-bg);
+    color: var(--vscode-foreground);
+}
+
+.f-dir {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.9em;
+}
+
+.files-toggle {
+    margin-left: 10px;
+}
+
+.file-tree {
+    flex: 1;
+    overflow: auto;
+    min-height: 60px;
+}
+
+.f-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: var(--row-h);
+    padding-right: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.f-item:hover {
+    background: var(--hover);
+}
+
+.f-item.focused {
+    background: var(--sel-bg);
+}
+
+/* 「显示历史」时与该路径相关的文件 */
+.f-item.related {
+    box-shadow: inset 2px 0 0 var(--vscode-focusBorder);
+    background: color-mix(in srgb, var(--vscode-focusBorder) 12%, transparent);
+}
+
+.f-item.related .f-name {
+    font-weight: 600;
+}
+
+.chip.history {
+    color: var(--vscode-textLink-foreground);
+}
+
+.f-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.f-item.dir .f-name {
+    color: var(--dim);
+}
+
+.f-old {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.9em;
+}
+
+.f-status {
+    width: 12px;
+    text-align: center;
+    font-weight: 600;
+    font-size: 0.9em;
+    flex-shrink: 0;
+}
+
+.s-A .f-status, .s-A .f-name { color: var(--vscode-gitDecoration-addedResourceForeground); }
+.s-M .f-status, .s-M .f-name { color: var(--vscode-gitDecoration-modifiedResourceForeground); }
+.s-D .f-status, .s-D .f-name { color: var(--vscode-gitDecoration-deletedResourceForeground); }
+.s-R .f-status, .s-R .f-name,
+.s-C .f-status, .s-C .f-name { color: var(--vscode-gitDecoration-renamedResourceForeground); }
+.s-D .f-name { text-decoration: line-through; }
+.s-U .f-status, .s-U .f-name { color: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-errorForeground)); }
+.f-item.untracked .f-status, .f-item.untracked .f-name { color: var(--vscode-gitDecoration-untrackedResourceForeground); }
+
+.stash-actions {
+    display: flex;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.commit-info {
+    flex-shrink: 0;
+    max-height: 45%;
+    overflow: auto;
+    border-top: 1px solid var(--border);
+    padding: 6px 8px 8px;
+    user-select: text;
+}
+
+.commit-info .subject {
+    font-weight: 600;
+    margin-bottom: 4px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.commit-info .body {
+    margin: 0 0 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+    color: var(--vscode-foreground);
+}
+
+.kv {
+    display: flex;
+    gap: 8px;
+    line-height: 1.6;
+}
+
+.kv .k {
+    width: 44px;
+    flex-shrink: 0;
+    color: var(--dim);
+}
+
+.kv .v {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.kv .v .label {
+    margin: 1px 3px 1px 0;
+}
+
+/* ---------------------------------------------------------------- 内嵌对比（单个文件历史） */
+
+.diff-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 12px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.diff-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.diff-title .f-name {
+    font-weight: 600;
+}
+
+.diff-title .f-status {
+    display: inline-block;
+}
+
+.diff-stat-add {
+    color: var(--vscode-gitDecoration-addedResourceForeground);
+}
+
+.diff-stat-del {
+    color: var(--vscode-gitDecoration-deletedResourceForeground);
+}
+
+.diff-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.diff-actions > a {
+    cursor: pointer;
+}
+
+.diff-body {
+    position: relative; /* 让单元格的 offsetTop 相对它计算，用于滚到第一处改动 */
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    /* 用编辑器的底色和前景色：语法高亮的配色是按编辑器底色设计的 */
+    background: var(--vscode-editor-background);
+    color: var(--vscode-editor-foreground);
+}
+
+.diff-note {
+    padding: 4px 8px;
+}
+
+.diff {
+    display: grid;
+    font-family: var(--vscode-editor-font-family);
+    font-size: var(--vscode-editor-font-size);
+    line-height: 1.5;
+    tab-size: 4;
+    user-select: text;
+}
+
+.diff.split {
+    grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+}
+
+.diff.unified {
+    grid-template-columns: max-content max-content minmax(0, 1fr);
+}
+
+/* 行号 */
+.dn {
+    padding: 0 10px 0 8px;
+    text-align: right;
+    color: var(--vscode-editorLineNumber-foreground);
+    user-select: none;
+}
+
+/*
+ * 行内容。默认不换行：单元格裁掉超出部分，内容 .dt 按所在一侧的偏移平移实现横向滚动
+ * （左侧 --sxl、右侧 / 合并视图 --sxr，两侧各自滚动；不换行时行高一致，上下始终对齐）。
+ * 左内边距为 0，裁切边正好在文字起点，平移出去的内容不会露在行号旁边。
+ */
+.dc {
+    min-height: 1.5em;
+    padding: 0 8px 0 0;
+    white-space: pre;
+    overflow: hidden;
+}
+
+.diff:not(.wrap) .dt {
+    display: inline-block;
+    transform: translateX(calc(var(--sxr, 0px) * -1));
+}
+
+.diff:not(.wrap) .dc.left .dt {
+    transform: translateX(calc(var(--sxl, 0px) * -1));
+}
+
+/* 「换行」开启：长行自动换行，左右两侧按网格行对齐 */
+.diff.wrap .dc {
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+/* 不换行时底部的横向滚动条：并排时左右各一条，宽度与两侧对齐 */
+.diff-hscroll {
+    display: flex;
+    flex-shrink: 0;
+    background: var(--vscode-editor-background);
+}
+
+.diff-hscroll > div {
+    overflow-x: auto;
+    overflow-y: hidden;
+}
+
+.diff-hscroll > .hs-l {
+    flex: none;
+    border-right: 1px solid var(--border);
+}
+
+.diff-hscroll > .hs-r {
+    flex: 1;
+    min-width: 0;
+}
+
+.diff-hscroll > div > div {
+    height: 1px;
+}
+
+.diff.split .dc.left {
+    border-right: 1px solid var(--border);
+}
+
+.diff .del {
+    background: var(--vscode-diffEditor-removedLineBackground, rgba(255, 0, 0, 0.2));
+}
+
+.diff .add {
+    background: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, 0.2));
+}
+
+.diff .del .ch {
+    background: var(--vscode-diffEditor-removedTextBackground, rgba(255, 0, 0, 0.35));
+}
+
+.diff .add .ch {
+    background: var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.35));
+}
+
+/* 并排时对侧没有对应行的占位，斜纹同 VS Code 的 diff 编辑器 */
+.diff .fill {
+    background: repeating-linear-gradient(
+        -45deg,
+        transparent 0 4px,
+        color-mix(in srgb, var(--vscode-foreground) 8%, transparent) 4px 5px
+    );
+}
+
+/* 折叠的未改动段 */
+.dfold {
+    grid-column: 1 / -1;
+    padding: 1px 8px;
+    font-family: var(--vscode-font-family);
+    font-size: 0.9em;
+    color: var(--vscode-textLink-foreground);
+    background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+    cursor: pointer;
+    user-select: none;
+}
+
+.dfold:hover {
+    text-decoration: underline;
+}
+
+.diff-commit {
+    flex-shrink: 0;
+    padding: 4px 8px;
+    border-top: 1px solid var(--border);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.diff-commit .subject {
+    font-weight: 600;
+}
+
+/* ---------------------------------------------------------------- 菜单与提示 */
+
+.menu {
+    position: fixed;
+    z-index: 100;
+    min-width: 180px;
+    padding: 4px 0;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-menu-foreground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-menu-border, var(--border));
+    border-radius: 4px;
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+}
+
+.menu-item {
+    padding: 3px 18px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.menu-item:hover {
+    background: var(--vscode-menu-selectionBackground, var(--sel-active-bg));
+    color: var(--vscode-menu-selectionForeground, var(--sel-active-fg));
+}
+
+.menu-item.danger {
+    color: var(--vscode-errorForeground);
+}
+
+.menu-item.disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+
+.menu-sep {
+    height: 1px;
+    margin: 4px 0;
+    background: var(--vscode-menu-separatorBackground, var(--border));
+}
+
+.toast {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    max-width: 60%;
+    padding: 6px 10px;
+    border-radius: 4px;
+    background: var(--vscode-notifications-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-notifications-foreground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-notifications-border, var(--border));
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.15s, transform 0.15s;
+    pointer-events: none;
+    white-space: pre-wrap;
+    word-break: break-word;
+    z-index: 101;
+}
+
+.toast.show {
+    opacity: 1;
+    transform: none;
+}

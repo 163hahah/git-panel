@@ -1,0 +1,11 @@
+src/**
+tsconfig*.json
+**/*.map
+test/**
+*.vsix
+# 运行时依赖（vscode-textmate、vscode-oniguruma）由 vsce 按 dependencies 打包，devDependencies 不会进包；
+# 依赖里只需要 release 下的运行时文件
+node_modules/vscode-textmate/release/tests/**
+node_modules/vscode-textmate/release/wasm/**
+node_modules/**/*.md
+node_modules/**/*.d.ts
