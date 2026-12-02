@@ -107,6 +107,63 @@ export interface LogFilter {
 
 export type FileStatus = "A" | "M" | "D" | "R" | "C" | "T" | "U";
 
+/**
+ * 冲突类型，按 git 的 ours（暂存区第 2 阶段）/ theirs（第 3 阶段）命名。
+ * 变基时 ours 是上游、theirs 是正在重放的提交，显示时由 webview 换成对应的说法。
+ */
+export type ConflictKind =
+    | "bothModified"
+    | "bothAdded"
+    | "deletedByUs"
+    | "deletedByThem"
+    | "addedByUs"
+    | "addedByThem"
+    | "bothDeleted";
+
+export interface ConflictInfo {
+    kind: ConflictKind;
+    /** 这次操作里出现过冲突、现在已解决（已 git add / git rm） */
+    resolved?: boolean;
+    /** 已解决且内容与 HEAD 相同，不算未提交的改动，只在冲突分组里列出 */
+    unchanged?: boolean;
+}
+
+/** 冲突的哪一边：mine 是合并编辑器左栏（你的改动），theirs 是右栏 */
+export type ConflictSide = "mine" | "theirs";
+
+/**
+ * 合并编辑器左右两栏和「用 xx」按钮的叫法。面板和合并编辑器共用，两处说法一致。
+ * 变基时 git 的 ours 是上游、theirs 才是你正在重放的提交，所以左栏（mine）取第 3 阶段。
+ */
+export const kConflictSides: Record<OperationKind, { mine: string; theirs: string; mineStage: 2 | 3 }> = {
+    merge: { mine: "本地", theirs: "传入", mineStage: 2 },
+    rebase: { mine: "你的提交", theirs: "上游", mineStage: 3 },
+    cherryPick: { mine: "本地", theirs: "Cherry-pick", mineStage: 2 },
+    revert: { mine: "本地", theirs: "Revert", mineStage: 2 },
+};
+
+/** 冲突类型的简短说明，按操作类型换成「本地 / 传入」「你的提交 / 上游」等说法 */
+export function conflictKindText(kind: ConflictKind, op: OperationKind): string {
+    const sides = kConflictSides[op];
+    const stageName = (stage: 2 | 3) => (stage === sides.mineStage ? sides.mine : sides.theirs);
+    switch (kind) {
+        case "bothModified":
+            return "双方修改";
+        case "bothAdded":
+            return "双方新增";
+        case "deletedByUs":
+            return `${stageName(2)}已删除`;
+        case "deletedByThem":
+            return `${stageName(3)}已删除`;
+        case "addedByUs":
+            return `仅${stageName(2)}新增`;
+        case "addedByThem":
+            return `仅${stageName(3)}新增`;
+        case "bothDeleted":
+            return "双方删除";
+    }
+}
+
 export interface ChangedFile {
     status: FileStatus;
     path: string;
@@ -116,6 +173,8 @@ export interface ChangedFile {
     untracked?: boolean;
     /** 右侧版本改取自这个提交（stash 的未跟踪文件存放在第三个父提交里） */
     rightRef?: string;
+    /** 进行中的合并 / 变基里的冲突文件（仅未提交的改动） */
+    conflict?: ConflictInfo;
 }
 
 export interface CommitDetails {
@@ -233,6 +292,12 @@ export type WebviewMessage =
     | { type: "tagAction"; action: TagAction; name: string }
     | { type: "operationAction"; action: OperationAction }
     | { type: "workingAction"; action: WorkingAction }
+    /** 打开冲突文件的三栏合并（不能三栏合并的冲突改为选择用哪一边） */
+    | { type: "openConflict"; path: string }
+    /** 整个文件用某一边的版本并标记已解决 */
+    | { type: "resolveConflicts"; paths: string[]; side: ConflictSide }
+    /** 已在编辑器里手动改好：标记为已解决（git add） */
+    | { type: "markResolved"; path: string }
     | { type: "toggleFavorite"; ref: string };
 
 /** 扩展 → webview */
@@ -260,6 +325,8 @@ export type ExtensionMessage =
     | { type: "filterBranches"; branches: string[] }
     /** 显示某个文件/文件夹的历史；path 为空表示整个仓库 */
     | { type: "showHistory"; root: string; path: string; follow: boolean }
+    /** 定位到「未提交的改动」，显示冲突文件 */
+    | { type: "showConflicts" }
     | { type: "error"; message: string }
     | { type: "busy"; busy: boolean };
 

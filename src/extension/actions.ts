@@ -3,6 +3,8 @@ import * as vscode from "vscode";
 import type {
     BranchAction,
     CommitAction,
+    ConflictKind,
+    ConflictSide,
     Operation,
     OperationAction,
     OperationKind,
@@ -11,6 +13,7 @@ import type {
     TagAction,
     WorkingAction,
 } from "../shared/protocol";
+import { conflictKindText, kConflictSides } from "../shared/protocol";
 import { GitError, type Git } from "./git";
 import type { GitExtension, GitRepository } from "./gitApi";
 import { openPanelDiff, revisionUri } from "./revisionContent";
@@ -28,6 +31,30 @@ const kOperationCommand: Record<OperationKind, string> = {
     cherryPick: "cherry-pick",
     revert: "revert",
 };
+
+/** 各冲突类型下暂存区里有没有 [第 2 阶段 ours, 第 3 阶段 theirs] 的文件 */
+const kStageExists: Record<ConflictKind, [boolean, boolean]> = {
+    bothModified: [true, true],
+    bothAdded: [true, true],
+    deletedByUs: [false, true],
+    deletedByThem: [true, false],
+    addedByUs: [true, false],
+    addedByThem: [false, true],
+    bothDeleted: [false, false],
+};
+
+/** 已为用户把合并编辑器切到过三列布局（只切一次） */
+const kMergeLayoutKey = "gitPanel.mergeColumnLayoutApplied";
+
+/** 文件前 8000 字节里有 NUL 时按二进制处理（与 git 的判断方式一致）；读不到时返回 false */
+async function isBinaryFile(uri: vscode.Uri): Promise<boolean> {
+    try {
+        const data = await vscode.workspace.fs.readFile(uri);
+        return data.subarray(0, 8000).includes(0);
+    } catch {
+        return false;
+    }
+}
 
 /** 本地改动会被覆盖、git 拒绝切换时的报错 */
 const kOverwriteError = /would be overwritten by checkout|commit your changes or stash them/i;
@@ -117,6 +144,10 @@ export interface ActionHost {
     /** 让日志按这些分支/范围过滤 */
     filterLog(branches: string[]): void;
     toggleFavorite(root: string, ref: string): void;
+    /** 打开 Git 面板并定位到「未提交的改动」里的冲突文件 */
+    showConflicts(): void;
+    /** 跨工作区保存的扩展状态 */
+    readonly globalState: vscode.Memento;
 }
 
 export class Actions {
@@ -168,12 +199,12 @@ export class Actions {
                 `${title}：出现冲突，${op.conflicts} 个文件需要解决。`,
                 {
                     modal: true,
-                    detail: `在源代码管理里解决冲突并暂存（git add）后，点 Git 面板顶部的「继续」；不想要了就点「中止」回到${kOperationText[op.kind]}前的状态。`,
+                    detail: `在 Git 面板「未提交的改动」顶部的冲突分组里点文件，用三栏合并解决；全部解决后点面板顶部的「继续」，不想要了就点「中止」回到${kOperationText[op.kind]}前的状态。`,
                 },
-                "打开源代码管理"
+                "解决冲突"
             );
             if (pick) {
-                await vscode.commands.executeCommand("workbench.view.scm");
+                this.host.showConflicts();
             }
             return;
         }
@@ -1280,6 +1311,227 @@ export class Actions {
         }
     }
 
+    // ---------------------------------------------------------------- 冲突解决
+
+    /**
+     * 打开冲突文件：双方都有内容的文本文件用内置合并编辑器（三列：左 mine / 中 结果 / 右 theirs），
+     * 删除类冲突、二进制文件等不能三栏合并的，改为选择整个文件用哪一边。
+     */
+    async openConflict(file: string): Promise<void> {
+        const root = this.requireRoot();
+        if (!root) {
+            return;
+        }
+        const [op, conflicts] = await Promise.all([this.git.getOperation(root), this.git.getConflicts(root)]);
+        const kind = conflicts.get(file);
+        if (!kind) {
+            // 已经解决了：按普通文件打开
+            void vscode.window.showInformationMessage(`${file} 的冲突已解决。`);
+            this.host.refresh();
+            return;
+        }
+        const uri = vscode.Uri.file(path.join(root, file));
+        const mergeable = (kind === "bothModified" || kind === "bothAdded") && !(await isBinaryFile(uri));
+        if (!mergeable) {
+            await this.pickConflictSide(root, op, file, kind);
+            return;
+        }
+
+        const sides = kConflictSides[op?.kind ?? "merge"];
+        const labels = await this.conflictLabels(root, op);
+        // 内置 Git 扩展管理的仓库用它的 git: 地址，合并编辑器才会出现「完成合并」按钮（完成后自动 git add）
+        const managed = !!getGitRepository(root);
+        const stageUri = (stage: 1 | 2 | 3) =>
+            managed
+                ? uri.with({ scheme: "git", query: JSON.stringify({ path: uri.fsPath, ref: `:${stage}` }) })
+                : revisionUri(root, `:${stage}`, file);
+        const theirsStage = sides.mineStage === 2 ? 3 : 2;
+        await vscode.commands.executeCommand("_open.mergeEditor", {
+            base: stageUri(1),
+            input1: { uri: stageUri(sides.mineStage), ...labels.mine },
+            input2: { uri: stageUri(theirsStage), ...labels.theirs },
+            output: uri,
+        });
+        // 第一次打开时切到三列布局（仿 WebStorm）；之后尊重用户在编辑器标题栏里的选择
+        if (!this.host.globalState.get<boolean>(kMergeLayoutKey)) {
+            try {
+                await vscode.commands.executeCommand("merge.columnLayout");
+                await this.host.globalState.update(kMergeLayoutKey, true);
+            } catch (e) {
+                console.warn("[git-panel] 切换合并编辑器三列布局失败", e);
+            }
+        }
+        if (!managed) {
+            void vscode.window.showInformationMessage(
+                "这个仓库不在内置 Git 扩展的管理范围内，合并编辑器里没有「完成合并」按钮。改好并保存后，在 Git 面板右键该文件 →「标记为已解决」。"
+            );
+        }
+    }
+
+    /** 合并编辑器左右两栏的标题和说明 */
+    private async conflictLabels(
+        root: string,
+        op: Operation | undefined
+    ): Promise<Record<"mine" | "theirs", { title: string; description?: string; detail?: string }>> {
+        const sides = kConflictSides[op?.kind ?? "merge"];
+        const commit = async (ref: string) => {
+            const out = await this.git
+                .exec(root, ["log", "-1", "--format=%h%x1f%s", ref])
+                .catch(() => "");
+            const [hash, subject] = out.trim().split("\x1f");
+            return hash ? { description: `$(git-commit) ${hash}`, detail: subject } : {};
+        };
+        const { headBranch } = await this.git.getHead(root);
+        const head = await commit("HEAD");
+        const local = {
+            title: sides.mine,
+            description: [headBranch ? `$(git-branch) ${headBranch}` : "", head.description].filter(Boolean).join("  "),
+            detail: "你的改动",
+        };
+        switch (op?.kind) {
+            case "merge": {
+                // MERGE_MSG 首行如「Merge branch 'feat/x' of https://… into main」
+                const source = /^Merge (?:remote-tracking branch|branch|tag|commit) '([^']+)'/.exec(op.detail ?? "")?.[1];
+                const incoming = await commit("MERGE_HEAD");
+                return {
+                    mine: local,
+                    theirs: {
+                        title: sides.theirs,
+                        description: [source ? `$(git-branch) ${source}` : "", incoming.description].filter(Boolean).join("  "),
+                        detail: "要合并进来的改动",
+                    },
+                };
+            }
+            case "rebase": {
+                const replaying = await commit("REBASE_HEAD");
+                return {
+                    mine: { title: sides.mine, description: replaying.description, detail: replaying.detail ?? "正在重放的提交" },
+                    theirs: { title: sides.theirs, description: head.description, detail: "变基目标及已经变基完成的提交" },
+                };
+            }
+            case "cherryPick": {
+                const picked = await commit("CHERRY_PICK_HEAD");
+                return { mine: local, theirs: { title: sides.theirs, ...picked } };
+            }
+            case "revert": {
+                const reverted = await commit("REVERT_HEAD");
+                return {
+                    mine: local,
+                    theirs: { title: sides.theirs, description: reverted.description, detail: reverted.detail && `撤销：${reverted.detail}` },
+                };
+            }
+            default:
+                // 没有进行中的操作也会有冲突，如 stash pop / apply：右栏是 stash 里的改动
+                return { mine: local, theirs: { title: sides.theirs, detail: "Stash 等传入的改动" } };
+        }
+    }
+
+    /** 不能三栏合并的冲突：选择整个文件用哪一边（某一边已删除时即「删除文件」） */
+    private async pickConflictSide(root: string, op: Operation | undefined, file: string, kind: ConflictKind): Promise<void> {
+        const sides = kConflictSides[op?.kind ?? "merge"];
+        const has = (side: ConflictSide) => kStageExists[kind][(side === "mine" ? sides.mineStage : 5 - sides.mineStage) - 2];
+        const item = (side: ConflictSide) => ({
+            label: `$(check) 用${sides[side]}的版本`,
+            description: has(side) ? "保留文件" : "删除文件",
+            side,
+        });
+        const working = vscode.Uri.file(path.join(root, file));
+        const exists = await vscode.workspace.fs.stat(working).then(
+            () => true,
+            () => false
+        );
+        const items: (vscode.QuickPickItem & { side?: ConflictSide; open?: boolean })[] = [
+            item("mine"),
+            item("theirs"),
+            ...(exists ? [{ label: "$(go-to-file) 在编辑器中打开", description: "手动处理后右键「标记为已解决」", open: true }] : []),
+        ];
+        const pick = await vscode.window.showQuickPick(items, {
+            placeHolder: `${file}：${conflictKindText(kind, op?.kind ?? "merge")}，选择保留哪一边`,
+        });
+        if (pick?.side) {
+            await this.resolveConflicts([file], pick.side);
+        } else if (pick?.open) {
+            await vscode.window.showTextDocument(working, { preview: true });
+        }
+    }
+
+    /**
+     * 整个文件用某一边的版本并标记已解决：该边有文件时 checkout --ours/--theirs 再 add，没有时 git rm。
+     * 多个文件时先确认；工作区里对这些文件的手动修改会被覆盖。
+     */
+    async resolveConflicts(files: string[], side: ConflictSide): Promise<void> {
+        const root = this.requireRoot();
+        if (!root) {
+            return;
+        }
+        const [op, conflicts] = await Promise.all([this.git.getOperation(root), this.git.getConflicts(root)]);
+        const targets = files.filter((f) => conflicts.has(f));
+        if (!targets.length) {
+            this.host.refresh();
+            return;
+        }
+        const sides = kConflictSides[op?.kind ?? "merge"];
+        const stage = side === "mine" ? sides.mineStage : sides.mineStage === 2 ? 3 : 2;
+        if (
+            targets.length > 1 &&
+            !(await this.confirm(
+                `${targets.length} 个冲突文件全部用${sides[side]}的版本？`,
+                `全部用${sides[side]}`,
+                `工作区里对这些文件的手动修改会被覆盖。\n${targets.slice(0, 10).join("\n")}${targets.length > 10 ? `\n…等 ${targets.length} 个` : ""}`
+            ))
+        ) {
+            return;
+        }
+        const keep = targets.filter((f) => kStageExists[conflicts.get(f)!][stage - 2]);
+        const remove = targets.filter((f) => !keep.includes(f));
+        const title = `用${sides[side]}的版本解决冲突`;
+        try {
+            if (keep.length) {
+                await this.exec(root, title, ["checkout", stage === 2 ? "--ours" : "--theirs", "--", ...keep]);
+                await this.git.exec(root, ["add", "--", ...keep]);
+            }
+            if (remove.length) {
+                await this.git.exec(root, ["rm", "--quiet", "-f", "--", ...remove]);
+            }
+        } catch (e) {
+            void vscode.window.showErrorMessage(`${title} 失败：${errorText(e)}`);
+        } finally {
+            this.host.refresh();
+        }
+    }
+
+    /** 已在编辑器里手动改好的冲突文件：保存后检查冲突标记，再 git add（文件已删除时记为删除） */
+    async markResolved(file: string): Promise<void> {
+        const root = this.requireRoot();
+        if (!root) {
+            return;
+        }
+        const uri = vscode.Uri.file(path.join(root, file));
+        const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === uri.fsPath.toLowerCase());
+        if (doc?.isDirty) {
+            await doc.save();
+        }
+        let text: string | undefined;
+        try {
+            text = doc ? doc.getText() : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
+        } catch {
+            // 文件已删除：按删除处理
+        }
+        if (
+            text !== undefined &&
+            /^(<{7}|>{7})(\s|$)/m.test(text) &&
+            !(await this.confirm(
+                `${file} 里还有冲突标记（<<<<<<< / >>>>>>>），仍然标记为已解决？`,
+                "仍然标记",
+                "标记后这些标记会原样进入提交。"
+            ))
+        ) {
+            return;
+        }
+        // -A：文件已删除时把删除记入暂存区
+        await this.run(root, `标记 ${file} 为已解决`, ["add", "-A", "--", file]);
+    }
+
     // ---------------------------------------------------------------- 进行中的合并 / 变基
 
     async operationAction(action: OperationAction): Promise<void> {
@@ -1300,11 +1552,11 @@ export class Actions {
                 if (op.conflicts > 0) {
                     const pick = await vscode.window.showWarningMessage(
                         `还有 ${op.conflicts} 个冲突文件未解决。`,
-                        { modal: true, detail: "在源代码管理里解决冲突并暂存（git add）后再继续。" },
-                        "打开源代码管理"
+                        { modal: true, detail: "在 Git 面板的冲突分组里逐个解决（三栏合并，或整个文件用某一边）后再继续。" },
+                        "解决冲突"
                     );
                     if (pick) {
-                        await vscode.commands.executeCommand("workbench.view.scm");
+                        this.host.showConflicts();
                     }
                     return;
                 }
@@ -1365,7 +1617,9 @@ export class Actions {
                       ? [{ label: "$(debug-step-over) 跳过当前提交", run: () => this.operationAction("skip") }]
                       : []),
                   { label: `$(close) 中止${kOperationText[op.kind]}`, run: () => this.operationAction("abort") },
-                  { label: "$(source-control) 打开源代码管理（解决冲突）", run: () => this.workingAction("openScm") },
+                  ...(op.conflicts
+                      ? [{ label: "$(warning) 解决冲突…", description: `${op.conflicts} 个文件`, run: () => this.host.showConflicts() }]
+                      : []),
                   { label: "", kind: vscode.QuickPickItemKind.Separator },
               ]
             : [];

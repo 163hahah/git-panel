@@ -3,6 +3,7 @@ import type {
     ChangedFile,
     Commit,
     CommitAction,
+    ConflictSide,
     DetailsPayload,
     ExtensionMessage,
     FileDiff,
@@ -15,7 +16,7 @@ import type {
     WebviewMessage,
     WorkingAction,
 } from "../shared/protocol.js";
-import { kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol.js";
+import { conflictKindText, kConflictSides, kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol.js";
 import { GraphLayout, type GraphRow } from "../shared/graph.js";
 import { diffStats, renderDiff, type DiffMode } from "./diffView.js";
 
@@ -83,6 +84,8 @@ let autoSelectFirst = false;
 
 /** 列表顶部是否插入了「未提交的改动」伪行 */
 let hasWorkingRow = false;
+/** 收到「定位冲突文件」时日志还没加载出这一行：加载完后选中 */
+let pendingConflicts = false;
 /** 选中的提交，按列表顺序（较新在前），最多 2 个 */
 let selected: string[] = [];
 /** 选中的是 stash（不在提交列表里）时为它的哈希 */
@@ -314,12 +317,7 @@ function buildShell(): void {
         }
         const op = btn.dataset.op!;
         if (op === "files") {
-            if (hasWorkingRow) {
-                $("log-scroll").scrollTop = 0;
-                select([kUncommitted]);
-            } else {
-                post({ type: "workingAction", action: "openScm" });
-            }
+            showConflictFiles();
         } else {
             post({ type: "operationAction", action: op as "continue" | "skip" | "abort" });
         }
@@ -427,15 +425,19 @@ function renderBanner(): void {
         return;
     }
     const text = kOperationText[op.kind];
+    // 状态放在操作说明前面：说明（如合并信息）很长，窄面板里会被截掉
     const status = op.conflicts
-        ? `<b>${op.conflicts}</b> 个冲突文件待解决，解决后在源代码管理里暂存（git add），再点「继续」`
-        : "冲突已全部解决，可以继续";
+        ? `<span class="op-todo"><b>${op.conflicts}</b> 个冲突文件待解决</span>，点「解决冲突」逐个处理，全部解决后点「继续」`
+        : `冲突已全部解决，点「继续」完成${text}`;
     const canSkip = op.kind === "rebase" || op.kind === "cherryPick";
+    el.classList.toggle("ok", !op.conflicts);
     el.innerHTML =
-        `<span class="op-icon">⚠</span>` +
-        `<span class="op-text"><b>${text}进行中</b>${op.progress ? `（${esc(op.progress)}）` : ""}${op.detail ? ` <span class="dim">${esc(op.detail)}</span>` : ""} — ${status}</span>` +
-        `<button class="text-btn" data-op="files" title="查看未提交的改动和冲突文件">查看文件</button>` +
-        `<button class="text-btn primary" data-op="continue"${op.conflicts ? ` title="还有冲突未解决"` : ""}>继续</button>` +
+        `<span class="op-icon">${op.conflicts ? "⚠" : "✓"}</span>` +
+        `<span class="op-text"><b>${text}进行中</b>${op.progress ? `（${esc(op.progress)}）` : ""} — ${status}${op.detail ? ` <span class="dim">${esc(op.detail)}</span>` : ""}</span>` +
+        (op.conflicts
+            ? `<button class="text-btn primary" data-op="files" title="定位到冲突文件">解决冲突</button>`
+            : `<button class="text-btn" data-op="files" title="查看未提交的改动">查看文件</button>`) +
+        `<button class="text-btn${op.conflicts ? "" : " primary"}" data-op="continue"${op.conflicts ? ` title="还有冲突未解决"` : ""}>继续</button>` +
         (canSkip ? `<button class="text-btn" data-op="skip" title="跳过当前这个提交">跳过</button>` : "") +
         `<button class="text-btn" data-op="abort" title="回到${text}开始前的状态">中止</button>`;
     el.classList.remove("hidden");
@@ -475,6 +477,25 @@ function syncFilterInputs(): void {
     ($("f-path") as HTMLInputElement).value = filter.path;
     renderBranchChip();
     renderHistoryChip();
+}
+
+/**
+ * 选中「未提交的改动」，冲突文件在文件列表最上方。
+ * 这一行还没加载出来时等日志加载完再选；被文本 / 作者 / 路径等过滤条件挡住时先清掉过滤。
+ */
+function showConflictFiles(): void {
+    if (hasWorkingRow) {
+        $("log-scroll").scrollTop = 0;
+        select([kUncommitted]);
+        return;
+    }
+    pendingConflicts = true;
+    if (refs?.head && refs.uncommitted && !wantWorkingRow()) {
+        filter = emptyFilter();
+        syncFilterInputs();
+        renderBranches();
+        reloadLog(true);
+    }
 }
 
 function setBranchFilter(branches: string[]): void {
@@ -1072,6 +1093,13 @@ function onLog(m: Extract<ExtensionMessage, { type: "log" }>): void {
     }
     if (m.skip === 0) {
         updateAuthors();
+        if (pendingConflicts) {
+            pendingConflicts = false;
+            if (hasWorkingRow) {
+                $("log-scroll").scrollTop = 0;
+                select([kUncommitted]);
+            }
+        }
         if (autoSelectFirst) {
             autoSelectFirst = false;
             if (commits.length && selected.length === 0) {
@@ -1659,8 +1687,64 @@ function renderDetails(): void {
             `</div>`
         );
     };
+    // 冲突分组：这次合并 / 变基里出现过冲突的文件，固定在最上面，不受树形 / 平铺和目录折叠影响
+    const conflictFiles = d.to === kWorkingTree ? shownFiles.filter((f) => f.conflict) : [];
+    const otherFiles = conflictFiles.length ? shownFiles.filter((f) => !f.conflict) : shownFiles;
+    const unresolved = conflictFiles.filter((f) => !f.conflict!.resolved);
+    if (conflictFiles.length) {
+        const opKind = refs?.operation?.kind ?? "merge";
+        const sides = kConflictSides[opKind];
+        const conflictLine = (f: ChangedFile) => {
+            const c = f.conflict!;
+            const slash = f.path.lastIndexOf("/");
+            const fname = f.path.slice(slash + 1);
+            const dir = slash > 0 ? f.path.slice(0, slash) : "";
+            const mergeable = c.kind === "bothModified" || c.kind === "bothAdded";
+            const tip = c.resolved
+                ? c.unchanged
+                    ? "冲突已解决，结果与 HEAD 相同"
+                    : "冲突已解决，单击查看与 HEAD 的差异"
+                : mergeable
+                  ? "冲突待解决，单击打开三栏合并"
+                  : "冲突待解决，单击选择保留哪一边";
+            const acts = c.resolved
+                ? ""
+                : (mergeable ? `<a data-cact="merge" title="打开三栏合并">合并…</a>` : "") +
+                  `<a data-cact="mine" title="整个文件用${sides.mine}的版本">用${sides.mine}</a>` +
+                  `<a data-cact="theirs" title="整个文件用${sides.theirs}的版本">用${sides.theirs}</a>`;
+            return (
+                `<div class="f-item file conflict-row s-${c.resolved ? f.status : "U"}${c.resolved ? " resolved" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}" data-f="${d.files.indexOf(f)}" title="${esc(f.path)}\n${tip}">` +
+                `<span class="f-status">${c.resolved ? "✓" : "U"}</span><span class="f-name">${esc(fname)}</span>` +
+                (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
+                `<span class="c-kind">${esc(conflictKindText(c.kind, opKind))}</span>` +
+                `<span class="c-right"><span class="c-acts">${acts}</span>` +
+                `<span class="c-badge ${c.resolved ? "done" : "todo"}">${c.resolved ? "已解决" : "待解决"}</span></span>` +
+                `</div>`
+            );
+        };
+        const allDone = !unresolved.length;
+        lines.push(
+            `<div class="conflict-group${allDone ? " all-done" : ""}">` +
+                `<div class="cg-head"><span class="cg-icon">${allDone ? "✓" : "⚠"}</span><b>冲突</b>` +
+                `<span class="cg-progress">已解决 ${conflictFiles.length - unresolved.length}/${conflictFiles.length}</span>` +
+                (allDone
+                    ? `<span class="dim">${refs?.operation ? "全部解决，可以点顶部的「继续」" : "全部解决"}</span>`
+                    : `<span class="cg-acts"><a data-cact-all="mine" title="全部冲突文件用${sides.mine}的版本">全部用${sides.mine}</a>` +
+                      `<a data-cact-all="theirs" title="全部冲突文件用${sides.theirs}的版本">全部用${sides.theirs}</a></span>`) +
+                `</div>` +
+                // 未解决的排前面
+                [...conflictFiles]
+                    .sort((a, b) => Number(!!a.conflict!.resolved) - Number(!!b.conflict!.resolved) || a.path.localeCompare(b.path))
+                    .map(conflictLine)
+                    .join("") +
+                `</div>`
+        );
+        if (otherFiles.length) {
+            lines.push(`<div class="f-group-title">其他改动（${otherFiles.length}）</div>`);
+        }
+    }
     if (ui.flatFiles) {
-        for (const f of [...shownFiles].sort((a, b) => a.path.localeCompare(b.path))) {
+        for (const f of [...otherFiles].sort((a, b) => a.path.localeCompare(b.path))) {
             lines.push(fileLine(f, 8, true));
         }
     } else {
@@ -1676,13 +1760,14 @@ function renderDetails(): void {
                 lines.push(fileLine(f, 20 + depth * 14, false));
             }
         };
-        walk(buildFileTree(shownFiles), 0);
+        walk(buildFileTree(otherFiles), 0);
     }
 
-    const conflicts = d.files.filter((f) => f.status === "U").length;
+    // 已解决且与 HEAD 相同的冲突文件不算改动
+    const changedCount = d.files.filter((f) => !f.conflict?.unchanged).length;
     const header =
         d.to === kWorkingTree
-            ? `未提交的改动，${d.files.length} 个文件${conflicts ? `，<span class="conflict-text">${conflicts} 个冲突</span>` : ""}<span class="dim">（对比 HEAD）</span>`
+            ? `未提交的改动，${changedCount} 个文件${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}<span class="dim">（对比 HEAD）</span>`
             : stash
               ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
               : d.hashes.length === 2
@@ -1703,7 +1788,7 @@ function renderDetails(): void {
     if (d.to === kWorkingTree) {
         info = `
 <div class="commit-info">
-  <div class="dim">单击文件查看与 HEAD 的差异${conflicts ? "；冲突文件（U）单击直接打开，用编辑器里的冲突标记或合并编辑器解决" : ""}。右键这一行可 Stash 或丢弃改动。</div>
+  <div class="dim">单击文件查看与 HEAD 的差异${unresolved.length ? "；冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键这一行可 Stash 或丢弃改动。</div>
 </div>`;
     } else if (stash) {
         const { text, branch } = stashText(stash);
@@ -1856,12 +1941,37 @@ function onDetailsClick(e: MouseEvent): void {
         renderDetails();
         return;
     }
+    // 冲突分组：整组 / 单个文件用某一边、打开三栏合并
+    const all = target.closest<HTMLElement>("[data-cact-all]");
+    if (all) {
+        if (e.type === "click" && details) {
+            const paths = details.files.filter((f) => f.conflict && !f.conflict.resolved).map((f) => f.path);
+            post({ type: "resolveConflicts", paths, side: all.dataset.cactAll as ConflictSide });
+        }
+        return;
+    }
+    const cact = target.closest<HTMLElement>("[data-cact]");
     const file = fileFromEvent(e);
+    if (cact) {
+        if (e.type === "click" && file) {
+            const act = cact.dataset.cact!;
+            if (act === "merge") {
+                post({ type: "openConflict", path: file.path });
+            } else {
+                post({ type: "resolveConflicts", paths: [file.path], side: act as ConflictSide });
+            }
+        }
+        return;
+    }
     if (file && details && e.type === "click") {
         $("details").querySelectorAll(".f-item.focused").forEach((n) => n.classList.remove("focused"));
         target.closest(".f-item")?.classList.add("focused");
         focusedFile = fileKey(details, file);
-        post({ type: "openDiff", from: details.from, to: details.to, file });
+        if (file.conflict && !file.conflict.resolved) {
+            post({ type: "openConflict", path: file.path });
+        } else {
+            post({ type: "openDiff", from: details.from, to: details.to, file });
+        }
     }
 }
 
@@ -1872,6 +1982,20 @@ function onDetailsContext(e: MouseEvent): void {
     }
     e.preventDefault();
     const d = details;
+    if (file.conflict && !file.conflict.resolved) {
+        const sides = kConflictSides[refs?.operation?.kind ?? "merge"];
+        const mergeable = file.conflict.kind === "bothModified" || file.conflict.kind === "bothAdded";
+        showMenu(e.clientX, e.clientY, [
+            { label: mergeable ? "合并…（三栏）" : "解决冲突…", run: () => post({ type: "openConflict", path: file.path }) },
+            { label: `用${sides.mine}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "mine" }) },
+            { label: `用${sides.theirs}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "theirs" }) },
+            { label: "标记为已解决（已手动改好）", run: () => post({ type: "markResolved", path: file.path }) },
+            "-",
+            { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: file.path }) },
+            { label: "复制相对路径", run: () => copy(file.path) },
+        ]);
+        return;
+    }
     showMenu(e.clientX, e.clientY, [
         { label: "显示差异", run: () => post({ type: "openDiff", from: d.from, to: d.to, file }) },
         { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: workingPathOf(file, d) }), disabled: file.status === "D" },
@@ -1966,6 +2090,9 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             return;
         case "log":
             onLog(m);
+            return;
+        case "showConflicts":
+            showConflictFiles();
             return;
         case "details":
             if (m.root === current && m.payload.hashes.join() === selected.join()) {

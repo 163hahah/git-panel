@@ -5,6 +5,7 @@ import type {
     ChangedFile,
     Commit,
     CommitDetails,
+    ConflictKind,
     FileDiff,
     FileStatus,
     LocalBranch,
@@ -313,22 +314,76 @@ export class Git {
         return count;
     }
 
-    /** 相对 HEAD 的全部未提交改动（暂存 + 未暂存 + 未跟踪），冲突文件状态为 U */
+    /** 相对 HEAD 的全部未提交改动（暂存 + 未暂存 + 未跟踪），冲突文件状态为 U 并带冲突类型 */
     async getWorkingChanges(root: string): Promise<ChangedFile[]> {
         const [tracked, untracked, conflicts] = await Promise.all([
             this.exec(root, ["diff", "-M", "--name-status", "-z", "HEAD"]),
             this.exec(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
-            this.exec(root, ["diff", "--name-only", "--diff-filter=U", "-z"]),
+            this.getConflicts(root),
         ]);
-        // 与 HEAD 比较时冲突文件显示为 M，按 --diff-filter=U 的结果改标为 U
-        const unmerged = new Set(conflicts.split("\0").filter(Boolean));
-        const result = parseNameStatusZ(tracked).map((f) =>
-            unmerged.has(f.path) ? { status: "U" as const, path: f.path } : f
-        );
+        // 与 HEAD 比较时冲突文件显示为 M 等状态，统一改标为 U
+        const result = parseNameStatusZ(tracked).map((f): ChangedFile => {
+            const kind = conflicts.get(f.path);
+            return kind ? { status: "U", path: f.path, conflict: { kind } } : f;
+        });
+        // diff HEAD 不一定列出全部冲突文件（如 HEAD 里没有的「对方新增」），补上漏掉的
+        const listed = new Set(result.map((f) => f.path));
+        for (const [p, kind] of conflicts) {
+            if (!listed.has(p)) {
+                result.push({ status: "U", path: p, conflict: { kind } });
+            }
+        }
         for (const p of untracked.split("\0")) {
             if (p) {
                 result.push({ status: "A", path: p, untracked: true });
             }
+        }
+        return result;
+    }
+
+    /**
+     * 未解决的冲突文件及冲突类型，按暂存区里存在的阶段判断：
+     * 1 = 共同祖先，2 = ours，3 = theirs。
+     */
+    async getConflicts(root: string): Promise<Map<string, ConflictKind>> {
+        // 每条为「<mode> <hash> <stage>\t<path>」
+        const out = await this.exec(root, ["ls-files", "--unmerged", "-z"]);
+        const stages = new Map<string, Set<string>>();
+        for (const entry of out.split("\0")) {
+            const tab = entry.indexOf("\t");
+            if (tab < 0) {
+                continue;
+            }
+            const stage = entry.slice(0, tab).split(" ")[2];
+            const p = entry.slice(tab + 1);
+            let set = stages.get(p);
+            if (!set) {
+                set = new Set();
+                stages.set(p, set);
+            }
+            set.add(stage);
+        }
+        const result = new Map<string, ConflictKind>();
+        for (const [p, s] of stages) {
+            const base = s.has("1");
+            const ours = s.has("2");
+            const theirs = s.has("3");
+            result.set(
+                p,
+                ours && theirs
+                    ? base
+                        ? "bothModified"
+                        : "bothAdded"
+                    : ours
+                      ? base
+                          ? "deletedByThem"
+                          : "addedByUs"
+                      : theirs
+                        ? base
+                            ? "deletedByUs"
+                            : "addedByThem"
+                        : "bothDeleted"
+            );
         }
         return result;
     }
@@ -380,8 +435,8 @@ export class Git {
         if (!operation) {
             return undefined;
         }
-        const conflicts = await this.exec(root, ["diff", "--name-only", "--diff-filter=U", "-z"]);
-        operation.conflicts = new Set(conflicts.split("\0").filter(Boolean)).size;
+        // 与文件列表用同一个来源，两处的冲突数才对得上
+        operation.conflicts = (await this.getConflicts(root)).size;
         return operation;
     }
 

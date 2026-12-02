@@ -253,6 +253,19 @@ button:hover {
     color: var(--vscode-editorWarning-foreground, #cca700);
 }
 
+/* 冲突已全部解决：黄条变绿，提示可以继续 */
+.op-banner.ok {
+    background: color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #73c991) 16%, transparent);
+}
+
+.op-banner.ok .op-icon {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.op-todo {
+    color: var(--vscode-errorForeground);
+}
+
 .op-text {
     flex: 1;
     min-width: 0;
@@ -806,6 +819,120 @@ button:hover {
 .s-D .f-name { text-decoration: line-through; }
 .s-U .f-status, .s-U .f-name { color: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-errorForeground)); }
 .f-item.untracked .f-status, .f-item.untracked .f-name { color: var(--vscode-gitDecoration-untrackedResourceForeground); }
+
+/* ---------------------------------------------------------------- 冲突分组（未提交的改动顶部） */
+
+.conflict-group {
+    --conflict: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-errorForeground));
+    margin: 4px 4px 6px;
+    border: 1px solid color-mix(in srgb, var(--conflict) 45%, transparent);
+    border-left: 3px solid var(--conflict);
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--conflict) 7%, transparent);
+}
+
+.conflict-group.all-done {
+    --conflict: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.cg-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: var(--row-h);
+    padding: 0 6px;
+    white-space: nowrap;
+}
+
+.cg-icon {
+    color: var(--conflict);
+}
+
+.cg-progress {
+    color: var(--dim);
+    font-size: 0.9em;
+}
+
+.cg-acts,
+.c-acts {
+    display: inline-flex;
+    gap: 2px;
+}
+
+.cg-acts {
+    margin-left: auto;
+}
+
+.cg-acts a,
+.c-acts a {
+    padding: 0 6px;
+    border-radius: 3px;
+    font-size: 0.9em;
+    color: var(--vscode-textLink-foreground);
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.cg-acts a:hover,
+.c-acts a:hover {
+    background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent);
+}
+
+.conflict-row {
+    padding-left: 8px;
+}
+
+.conflict-row.resolved .f-status {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.c-kind {
+    flex-shrink: 0;
+    color: var(--dim);
+    font-size: 0.9em;
+}
+
+.c-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin-left: auto;
+    padding-left: 8px;
+}
+
+/* 单个文件的操作只在悬停时出现，平时只看状态标签 */
+.c-acts {
+    display: none;
+}
+
+.conflict-row:hover .c-acts {
+    display: inline-flex;
+}
+
+.c-badge {
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 0.85em;
+    line-height: 16px;
+}
+
+.c-badge.todo {
+    color: #fff;
+    background: var(--vscode-gitDecoration-conflictingResourceForeground, var(--vscode-errorForeground));
+}
+
+.c-badge.done {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+    border: 1px solid color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #73c991) 60%, transparent);
+    line-height: 14px;
+}
+
+.f-group-title {
+    padding: 4px 8px 2px;
+    color: var(--dim);
+    font-size: 0.9em;
+}
 
 .stash-actions {
     display: flex;

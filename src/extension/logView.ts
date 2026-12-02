@@ -2,9 +2,11 @@ import * as path from "path";
 import * as vscode from "vscode";
 import type {
     ChangedFile,
+    ConflictKind,
     DetailsPayload,
     ExtensionMessage,
     FileDiff,
+    Operation,
     Refs,
     WebviewMessage,
 } from "../shared/protocol";
@@ -32,6 +34,13 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
     private ready = false;
     /** webview 未就绪时暂存的「显示历史」请求 */
     private pendingHistory?: { root: string; path: string; follow: boolean };
+    /** webview 未就绪时暂存的「定位冲突文件」请求 */
+    private pendingConflicts = false;
+    /**
+     * 每个仓库在当前这次合并 / 变基步骤里出现过的冲突文件，用来在解决后仍显示「已解决」。
+     * id 区分操作和变基的每一步，换了就重新记录。只存在内存里，重启 VS Code 后从头记。
+     */
+    private readonly conflictHistory = new Map<string, { id: string; kinds: Map<string, ConflictKind> }>();
     /** 面板当前显示的仓库和路径过滤（取自最近一次首页日志请求） */
     private shown?: { root: string; path: string };
     private readonly highlighter = new Highlighter();
@@ -146,6 +155,16 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
     filterLog(branches: string[]): void {
         void vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
         this.post({ type: "filterBranches", branches });
+    }
+
+    /** 打开面板并选中「未提交的改动」，冲突文件在文件列表最上方 */
+    showConflicts(): void {
+        if (this.view && this.ready) {
+            this.post({ type: "showConflicts" });
+        } else {
+            this.pendingConflicts = true;
+        }
+        void vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
     }
 
     async loadRefs(root: string): Promise<Refs> {
@@ -264,6 +283,10 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     if (pending && keyOf(pending.root) === this.tracker.current) {
                         this.post({ type: "showHistory", ...pending });
                     }
+                    if (this.pendingConflicts) {
+                        this.pendingConflicts = false;
+                        this.post({ type: "showConflicts" });
+                    }
                     this.refsSignature = "";
                     await this.pushRefs(true);
                     return;
@@ -305,6 +328,15 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     return;
                 case "workingAction":
                     await this.getActions().workingAction(m.action);
+                    return;
+                case "openConflict":
+                    await this.getActions().openConflict(m.path);
+                    return;
+                case "resolveConflicts":
+                    await this.getActions().resolveConflicts(m.paths, m.side);
+                    return;
+                case "markResolved":
+                    await this.getActions().markResolved(m.path);
                     return;
             }
 
@@ -383,7 +415,11 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
     private async loadDetails(root: string, hashes: string[], stash = false): Promise<void> {
         let payload: DetailsPayload;
         if (hashes[0] === kUncommitted) {
-            payload = { hashes, from: "HEAD", to: kWorkingTree, files: await this.git.getWorkingChanges(root) };
+            const [files, op] = await Promise.all([
+                this.git.getWorkingChanges(root),
+                this.git.getOperation(root).catch(() => undefined),
+            ]);
+            payload = { hashes, from: "HEAD", to: kWorkingTree, files: this.withResolvedConflicts(root, op, files) };
             this.post({ type: "details", root, payload });
             return;
         }
@@ -425,13 +461,59 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         }
     }
 
+    /**
+     * 记录这次合并 / 变基步骤里出现过的冲突文件，给已解决的标上 resolved；
+     * 已解决且与 HEAD 相同（不在改动列表里）的补进列表，标 unchanged，只在冲突分组里显示。
+     */
+    private withResolvedConflicts(root: string, op: Operation | undefined, files: ChangedFile[]): ChangedFile[] {
+        const key = keyOf(root);
+        // 没有进行中的操作时（如 stash pop 冲突），只在还有冲突时记录，全部解决后就不再显示
+        if (!op && !files.some((f) => f.conflict)) {
+            this.conflictHistory.delete(key);
+            return files;
+        }
+        const id = op ? `${op.kind}|${op.detail ?? ""}|${op.progress ?? ""}` : "none";
+        let history = this.conflictHistory.get(key);
+        if (!history || history.id !== id) {
+            history = { id, kinds: new Map() };
+            this.conflictHistory.set(key, history);
+        }
+        for (const f of files) {
+            if (f.conflict) {
+                history.kinds.set(f.path, f.conflict.kind);
+            }
+        }
+        const byPath = new Map(files.map((f) => [f.path, f]));
+        const result = files.map((f): ChangedFile => {
+            const kind = !f.conflict && history.kinds.get(f.path);
+            return kind ? { ...f, conflict: { kind, resolved: true } } : f;
+        });
+        for (const [p, kind] of history.kinds) {
+            if (!byPath.has(p)) {
+                result.push({ status: "M", path: p, conflict: { kind, resolved: true, unchanged: true } });
+            }
+        }
+        return result;
+    }
+
     private async openDiff(root: string, from: string, to: string, file: ChangedFile, preserveFocus = false): Promise<void> {
         const name = path.basename(file.path);
         const options: vscode.TextDocumentShowOptions = { preview: true, preserveFocus };
         if (to === kWorkingTree) {
             const working = vscode.Uri.file(path.join(root, file.path));
             if (file.status === "U") {
-                // 冲突文件直接打开，用编辑器里的冲突标记 / 合并编辑器解决
+                // 未解决的冲突文件：三栏合并
+                await this.getActions().openConflict(file.path);
+                return;
+            }
+            if (file.conflict?.unchanged) {
+                // 已解决且与 HEAD 相同，没有差异可看，直接打开文件（解决成删除时工作区里没有文件）
+                try {
+                    await vscode.workspace.fs.stat(working);
+                } catch {
+                    void vscode.window.showInformationMessage(`${file.path} 已解决，与 HEAD 相同（文件不存在）。`);
+                    return;
+                }
                 await vscode.window.showTextDocument(working, options);
                 return;
             }

@@ -96,6 +96,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         refresh: () => provider.refresh(),
         filterLog: (branches) => provider.filterLog(branches),
         toggleFavorite: (root, ref) => provider.toggleFavorite(root, ref),
+        showConflicts: () => provider.showConflicts(),
+        globalState: context.globalState,
     });
 
     /**
