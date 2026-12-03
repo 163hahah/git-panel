@@ -236,12 +236,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand("gitPanel.refresh", () => provider.refresh()),
         vscode.commands.registerCommand("gitPanel.openWorkingFile", openWorkingFile),
         vscode.commands.registerCommand("gitPanel.compareWithBranch", compareWithBranch),
+        // 本扩展打开的差异对比里按 Esc 关闭（仿 WebStorm）；查找框、补全等其他 Esc 场景由 package.json 的 when 条件排除
+        vscode.commands.registerCommand("gitPanel.closeDiff", async () => {
+            const tab = activePanelDiffTab();
+            if (tab) {
+                await vscode.window.tabGroups.close(tab);
+            }
+        }),
+        vscode.window.tabGroups.onDidChangeTabs(updateDiffContext),
+        vscode.window.tabGroups.onDidChangeTabGroups(updateDiffContext),
         vscode.workspace.onDidChangeConfiguration((e) => {
             if (e.affectsConfiguration("gitPanel.showStatusBarBranch")) {
                 provider.refresh();
             }
         })
     );
+    updateDiffContext();
+}
+
+/** 当前激活的标签页是本扩展打开的差异对比（至少一侧是历史版本 gitpanel-rev:）时返回它 */
+function activePanelDiffTab(): vscode.Tab | undefined {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const input = tab?.input;
+    return input instanceof vscode.TabInputTextDiff &&
+        (input.original.scheme === kRevisionScheme || input.modified.scheme === kRevisionScheme)
+        ? tab
+        : undefined;
+}
+
+/** 维护 gitPanel.diffActive 上下文，供 Esc 关闭对比的快捷键判断 */
+function updateDiffContext(): void {
+    void vscode.commands.executeCommand("setContext", "gitPanel.diffActive", !!activePanelDiffTab());
 }
 
 export function deactivate(): void {}

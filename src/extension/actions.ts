@@ -1350,6 +1350,27 @@ export class Actions {
             case "commit":
                 await this.stageForCommit(root, files);
                 return;
+            case "stage":
+            case "unstage":
+                await this.toggleStaged(root, files, action === "stage");
+                return;
+        }
+    }
+
+    /**
+     * 暂存 / 取消暂存（git add -A / git restore --staged）。操作很快，不弹进度通知，免得连续点几个文件时通知闪个不停；
+     * 失败时照常提示。
+     */
+    private async toggleStaged(root: string, files: ChangedFile[], stage: boolean): Promise<void> {
+        const args = stage
+            ? ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
+            : ["--literal-pathspecs", "restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"];
+        try {
+            await this.git.exec(root, args, { input: Actions.pathsOf(files).join("\0") });
+        } catch (e) {
+            await this.showFailure(root, stage ? "暂存" : "取消暂存", e);
+        } finally {
+            this.host.refresh();
         }
     }
 

@@ -56,6 +56,8 @@ interface UiState {
     diffWidth: number;
     /** 内嵌对比的长行自动换行；默认不换行、横向滚动 */
     diffWrap: boolean;
+    /** 详情区下方提交信息的高度（拖动文件列表与提交信息之间的分隔条调整）；0 表示默认，最高占 45% */
+    infoHeight: number;
 }
 
 const ui: UiState = {
@@ -66,6 +68,7 @@ const ui: UiState = {
     diffMode: "split",
     diffWidth: 0,
     diffWrap: false,
+    infoHeight: 0,
     ...((vscode.getState() as Partial<UiState> | undefined) ?? {}),
 };
 const saveUi = () => vscode.setState(ui);
@@ -394,6 +397,9 @@ function buildShell(): void {
 
     setupSplitter("split-left", () => "leftWidth", 1);
     setupSplitter("split-right", () => (diffLayout() ? "diffWidth" : "rightWidth"), -1);
+    setupInfoSplitter();
+    // 面板变矮时，拖动过的提交信息高度重新限制，避免把文件列表挤没
+    new ResizeObserver(() => applyInfoHeight()).observe($("details"));
 
     document.addEventListener("mousedown", (e) => {
         if (!(e.target as HTMLElement).closest("#menu")) {
@@ -443,6 +449,68 @@ function setupSplitter(id: string, keyOf: () => WidthKey, dir: 1 | -1): void {
         };
         window.addEventListener("mousemove", move);
         window.addEventListener("mouseup", up);
+    });
+}
+
+/** 提交信息的高度：拖动过时用保存的值（再按当前详情区高度限制一次），否则交给 CSS 默认 */
+function applyInfoHeight(): void {
+    const info = $("details").querySelector<HTMLElement>(".commit-info");
+    if (!info) {
+        return;
+    }
+    if (!ui.infoHeight) {
+        info.style.height = "";
+        info.style.maxHeight = "";
+        return;
+    }
+    info.style.maxHeight = "none";
+    info.style.height = clampInfoHeight(ui.infoHeight) + "px";
+}
+
+/** 上下都至少留 60px：文件列表（含标题栏）和提交信息都不会被拖没 */
+function clampInfoHeight(h: number): number {
+    const details = $("details");
+    const header = details.querySelector<HTMLElement>(".files-header")?.offsetHeight ?? 0;
+    const max = Math.max(60, details.clientHeight - header - 60);
+    return Math.round(Math.max(60, Math.min(max, h)));
+}
+
+/**
+ * 文件列表与提交信息之间的上下分隔条。详情区每次重绘都会重建分隔条，所以在 #details 上委托处理；
+ * 双击恢复默认高度。
+ */
+function setupInfoSplitter(): void {
+    const details = $("details");
+    details.addEventListener("mousedown", (e) => {
+        const bar = (e.target as HTMLElement).closest<HTMLElement>(".info-splitter");
+        const info = details.querySelector<HTMLElement>(".commit-info");
+        if (!bar || !info || e.button !== 0) {
+            return;
+        }
+        e.preventDefault();
+        const startY = e.clientY;
+        const start = info.offsetHeight;
+        bar.classList.add("active");
+        const move = (ev: MouseEvent) => {
+            // 分隔条往上拖，提交信息变高
+            ui.infoHeight = clampInfoHeight(start - (ev.clientY - startY));
+            applyInfoHeight();
+        };
+        const up = () => {
+            bar.classList.remove("active");
+            window.removeEventListener("mousemove", move);
+            window.removeEventListener("mouseup", up);
+            saveUi();
+        };
+        window.addEventListener("mousemove", move);
+        window.addEventListener("mouseup", up);
+    });
+    details.addEventListener("dblclick", (e) => {
+        if ((e.target as HTMLElement).closest(".info-splitter")) {
+            ui.infoHeight = 0;
+            applyInfoHeight();
+            saveUi();
+        }
     });
 }
 
@@ -1958,6 +2026,7 @@ function renderDetails(): void {
         return (
             `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}${d.to === kWorkingTree && pickedFiles.has(f.path) ? " picked" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
             `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
+            (f.staged === "full" ? `<span class="f-staged" title="最新改动已全部加入暂存区">已暂存</span>` : "") +
             (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
             (f.oldPath ? `<span class="dim f-old">← ${esc(f.oldPath)}</span>` : "") +
             (d.to === kWorkingTree && pickable(f) ? fileActsHtml(f) : "") +
@@ -2042,9 +2111,10 @@ function renderDetails(): void {
 
     // 已解决且与 HEAD 相同的冲突文件不算改动
     const changedCount = d.files.filter((f) => !f.conflict?.unchanged).length;
+    const stagedCount = d.files.filter((f) => f.staged === "full").length;
     const header =
         d.to === kWorkingTree
-            ? `未提交的改动，${changedCount} 个文件${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}<span class="dim">（对比 HEAD）</span>`
+            ? `未提交的改动，${changedCount} 个文件${stagedCount ? ` · <span class="staged-text">已暂存 ${stagedCount}</span>` : ""}${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}<span class="dim">（对比 HEAD）</span>`
             : stash
               ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
               : d.compare
@@ -2138,7 +2208,9 @@ function renderDetails(): void {
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
         `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>
 <div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
+${info ? `<div class="info-splitter" title="拖动调整高度，双击恢复默认"></div>` : ""}
 ${info}`;
+    applyInfoHeight();
     updateCommitButton();
     el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
 }
@@ -2172,13 +2244,14 @@ function syncPickedDom(): void {
     updateCommitButton();
 }
 
-/** 未提交的改动里文件行悬停时的快捷按钮 */
-type FileAct = "open" | "rollback" | "commit";
+/** 未提交的改动里文件行悬停时的快捷按钮；第三个按未暂存 / 已暂存显示「暂存」或「取消暂存」 */
+type FileAct = "open" | "rollback" | "stage" | "unstage";
 
 const kFileActIcons: Record<FileAct, string> = {
     open: kTreeIcon(`<path d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"/><path d="M9 2.5V6h3.5"/>`),
     rollback: kTreeIcon(`<path d="M3.5 6.5H10a3 3 0 0 1 0 6H7"/><path d="M6 3.5 3 6.5l3 3"/>`),
-    commit: kTreeIcon(`<path d="M3 8.5l3 3 7-7"/>`),
+    stage: kTreeIcon(`<path d="M8 3.5v9M3.5 8h9"/>`),
+    unstage: kTreeIcon(`<path d="M3.5 8h9"/>`),
 };
 
 /** 悬停按钮作用的文件：这一行在多选里时是全部选中的文件，否则只是这一行（与右键菜单一致） */
@@ -2195,11 +2268,19 @@ function fileActTitle(act: FileAct, f: ChangedFile): string {
     }
     const n = pickedFiles.has(f.path) ? fileActTargets(f).length : 1;
     const what = n > 1 ? `选中的 ${n} 个文件` : "此文件";
-    return act === "rollback" ? `回滚${what}…（会先确认）` : `提交${what}…：暂存后打开源代码管理`;
+    switch (act) {
+        case "rollback":
+            return `回滚${what}…（会先确认）`;
+        case "stage":
+            return `暂存${what}`;
+        default:
+            return `取消暂存${what}`;
+    }
 }
 
 function fileActsHtml(f: ChangedFile): string {
-    const acts: FileAct[] = ["open", "rollback", "commit"];
+    // 只有最新改动全部已暂存才算「已暂存」；暂存后又改过的按未暂存处理，点 + 把最新改动暂存进去
+    const acts: FileAct[] = ["open", "rollback", f.staged === "full" ? "unstage" : "stage"];
     return (
         `<span class="f-acts">` +
         acts
@@ -2263,6 +2344,9 @@ function postFilesAction(action: WorkingFilesAction, files: ChangedFile[], dirs?
 function workingFilesMenu(files: ChangedFile[], what: string, dirs?: string[]): MenuItem[] {
     const untracked = files.filter((f) => f.untracked).length;
     return [
+        // 全部已暂存时「暂存」置灰；暂存区里没有这些文件的任何内容时「取消暂存」置灰（暂存后又改过的也能取消）
+        { label: `暂存${what}`, run: () => postFilesAction("stage", files), disabled: files.every((f) => f.staged === "full") },
+        { label: `取消暂存${what}`, run: () => postFilesAction("unstage", files), disabled: !files.some((f) => f.staged) },
         { label: `提交${what}…`, run: () => postFilesAction("commit", files) },
         { label: `Stash ${what}…`, run: () => postFilesAction("stash", files) },
         {

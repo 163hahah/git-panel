@@ -123,6 +123,11 @@
         "title": "与分支比较…",
         "category": "Git Panel",
         "icon": "$(git-compare)"
+      },
+      {
+        "command": "gitPanel.closeDiff",
+        "title": "关闭对比",
+        "category": "Git Panel"
       }
     ],
     "menus": {
@@ -142,6 +147,10 @@
         {
           "command": "gitPanel.openWorkingFile",
           "when": "resourceScheme == gitpanel-rev"
+        },
+        {
+          "command": "gitPanel.closeDiff",
+          "when": "gitPanel.diffActive"
         },
         {
           "command": "gitPanel.compareWithBranch",
@@ -189,6 +198,11 @@
         "command": "gitPanel.openWorkingFile",
         "key": "f4",
         "when": "resourceScheme == gitpanel-rev"
+      },
+      {
+        "command": "gitPanel.closeDiff",
+        "key": "escape",
+        "when": "gitPanel.diffActive && isInDiffEditor && editorTextFocus && !findWidgetVisible && !suggestWidgetVisible && !parameterHintsVisible && !editorHasMultipleSelections && !inSnippetMode && !referenceSearchVisible && !markersNavigationVisible && !inlineSuggestionVisible && !renameInputVisible && !editorHoverVisible && !inlineChatVisible"
       }
     ],
     "configuration": {

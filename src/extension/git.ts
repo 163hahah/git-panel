@@ -321,15 +321,21 @@ export class Git {
 
     /** 相对 HEAD 的全部未提交改动（暂存 + 未暂存 + 未跟踪），冲突文件状态为 U 并带冲突类型 */
     async getWorkingChanges(root: string): Promise<ChangedFile[]> {
-        const [tracked, untracked, conflicts] = await Promise.all([
+        const [tracked, untracked, conflicts, status] = await Promise.all([
             this.exec(root, ["diff", "-M", "--name-status", "-z", "HEAD"]),
             this.exec(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
             this.getConflicts(root),
+            this.exec(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]),
         ]);
+        const staged = parseStagedStatus(status);
         // 与 HEAD 比较时冲突文件显示为 M 等状态，统一改标为 U
         const result = parseNameStatusZ(tracked).map((f): ChangedFile => {
             const kind = conflicts.get(f.path);
-            return kind ? { status: "U", path: f.path, conflict: { kind } } : f;
+            if (kind) {
+                return { status: "U", path: f.path, conflict: { kind } };
+            }
+            const s = staged.get(f.path);
+            return s ? { ...f, staged: s } : f;
         });
         // diff HEAD 不一定列出全部冲突文件（如 HEAD 里没有的「对方新增」），补上漏掉的
         const listed = new Set(result.map((f) => f.path));
@@ -722,6 +728,34 @@ export function parseLogWithFiles(out: string): Commit[] {
         commits.push(commit);
     }
     return commits;
+}
+
+/**
+ * 从 git status --porcelain=v1 -z 的输出里取每个文件的暂存状态（key 为当前路径）。
+ * 每条为「XY 路径」，X 是暂存区相对 HEAD、Y 是工作区相对暂存区；重命名 / 复制多跟一个原路径字段。
+ * X 有改动且 Y 没有 → 全部已暂存；X、Y 都有改动 → 部分暂存。冲突（含 U 或 AA / DD）不计。
+ */
+export function parseStagedStatus(out: string): Map<string, "full" | "partial"> {
+    const result = new Map<string, "full" | "partial">();
+    const parts = out.split("\0");
+    for (let i = 0; i < parts.length; i++) {
+        const entry = parts[i];
+        if (entry.length < 4) {
+            continue;
+        }
+        const x = entry[0];
+        const y = entry[1];
+        if (x === "R" || x === "C") {
+            i++;
+        }
+        if (x === "U" || y === "U" || (x === "A" && y === "A") || (x === "D" && y === "D")) {
+            continue;
+        }
+        if (x !== " " && x !== "?" && x !== "!") {
+            result.set(entry.slice(3), y === " " ? "full" : "partial");
+        }
+    }
+    return result;
 }
 
 export function parseNameStatusZ(out: string): ChangedFile[] {

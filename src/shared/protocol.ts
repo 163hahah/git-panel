@@ -175,6 +175,8 @@ export interface ChangedFile {
     rightRef?: string;
     /** 进行中的合并 / 变基里的冲突文件（仅未提交的改动） */
     conflict?: ConflictInfo;
+    /** 暂存状态（仅未提交的改动）：full 改动全部已暂存；partial 暂存后又有未暂存的修改；未暂存时为空 */
+    staged?: "full" | "partial";
 }
 
 export interface CommitDetails {
@@ -272,9 +274,9 @@ export type WorkingAction = "stash" | "discardAll" | "cleanUntracked" | "openScm
 /**
  * 针对「未提交的改动」里部分文件的操作：
  * rollback 回滚到 HEAD；stash 只 Stash 这些文件；ignore 加入 .gitignore（仅未跟踪文件）；
- * commit 暂存这些文件后打开源代码管理填写提交信息。
+ * commit 暂存这些文件后打开源代码管理填写提交信息；stage / unstage 只暂存 / 取消暂存，不离开面板。
  */
-export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "commit";
+export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "commit" | "stage" | "unstage";
 
 /** webview → 扩展 */
 export type WebviewMessage =

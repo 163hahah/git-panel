@@ -927,6 +927,23 @@ button:hover {
     background: var(--sel-bg);
 }
 
+/* 未提交的改动：「已暂存」标签，用源代码管理的「新增」绿 */
+.f-staged {
+    flex-shrink: 0;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 0.8em;
+    line-height: 1.5;
+    --staged-color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+    color: var(--staged-color);
+    border: 1px solid color-mix(in srgb, var(--staged-color) 45%, transparent);
+    background: color-mix(in srgb, var(--staged-color) 12%, transparent);
+}
+
+.staged-text {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
 /* 未提交的改动：文件行悬停时浮在行尾的快捷按钮。绝对定位盖住行尾（如平铺模式的目录名），
    不占布局，悬停时文件名不会被挤动；背景叠一层行的悬停 / 选中色，看起来与整行一致 */
 .f-item.file {
@@ -1158,11 +1175,23 @@ button:hover {
     margin-top: 6px;
 }
 
+/* 文件列表与提交信息之间的上下分隔条，样式与左右分隔条一致 */
+.info-splitter {
+    height: 4px;
+    flex-shrink: 0;
+    cursor: row-resize;
+    border-top: 1px solid var(--border);
+}
+
+.info-splitter:hover,
+.info-splitter.active {
+    background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
+}
+
 .commit-info {
     flex-shrink: 0;
     max-height: 45%;
     overflow: auto;
-    border-top: 1px solid var(--border);
     padding: 6px 8px 8px;
     user-select: text;
 }
