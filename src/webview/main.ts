@@ -2226,10 +2226,13 @@ function renderDetails(): void {
 
     let info = "";
     if (d.to === kWorkingTree) {
-        info = `
+        // 常规操作说明已去掉（勾选框、按钮本身的提示足够），只在有未解决冲突时提示怎么解决
+        if (unresolved.length) {
+            info = `
 <div class="commit-info">
-  <div class="dim">单击文件查看与 HEAD 的差异；勾选（或 Ctrl / Shift 点击）多个文件后，「提交…」、悬停按钮和右键菜单都对勾选的文件操作，标题栏的勾选框可一键全选；右键文件或目录可提交、回滚、Stash、加入 .gitignore${unresolved.length ? "。冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键提交列表里的这一行可 Stash 或丢弃全部改动。</div>
+  <div class="dim">冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边。</div>
 </div>`;
+        }
     } else if (stash) {
         const { text, branch } = stashText(stash);
         info = `
@@ -2351,10 +2354,11 @@ function updateCommitButton(): void {
     if (!btn) {
         return;
     }
+    // 按钮文字固定为「提交…」，不随勾选数变长挤占标题；勾选数放在悬停提示里
     const n = pickedFiles.size;
-    btn.textContent = n ? `提交勾选的 ${n} 个文件…` : "提交…";
+    btn.textContent = "提交…";
     btn.title = n
-        ? "暂存勾选的文件，然后在源代码管理里填写提交信息"
+        ? `暂存勾选的 ${n} 个文件，然后在源代码管理里填写提交信息`
         : "打开源代码管理填写提交信息；勾选文件后，可只暂存并提交这些文件";
 }
 

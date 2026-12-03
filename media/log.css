@@ -486,8 +486,10 @@ button:hover {
     font-size: 0.9em;
 }
 
+/* 分支行尾的 ↑↓ 待推送 / 待拉取数，加粗加大一点，细箭头在行尾不显眼 */
 .track {
-    font-size: 0.85em;
+    font-size: 0.95em;
+    font-weight: 700;
     color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--g0));
 }
 
