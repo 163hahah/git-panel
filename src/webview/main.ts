@@ -768,10 +768,14 @@ const kTreeIcons = {
     push: kTreeIcon(`<path d="M8 13.5V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10"/>`),
 };
 
-/** 右键菜单图标：比较（蓝）与合并（橙）用不同形状 + 颜色，避免误点 */
+/** 右键菜单图标：比较（蓝）、合并（橙）、Cherry-pick（紫）、Revert（黄）用不同形状 + 颜色，避免误点 */
 const kMenuIcons = {
     compare: `<span class="mi-compare">${kTreeIcons.compare}</span>`,
     merge: `<span class="mi-merge">${kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="10" r="1.7"/><path d="M4.5 5.2v5.6M4.5 5.2c0 3 2.6 4.8 5.3 4.8"/>`)}</span>`,
+    // 两颗樱桃：把别处的单个提交摘过来
+    cherryPick: `<span class="mi-cherry">${kTreeIcon(`<circle cx="4.5" cy="11.5" r="2.2"/><circle cx="11.5" cy="11.5" r="2.2"/><path d="M4.8 9.3C5.5 6 7.2 3.8 9.5 2.5M11.3 9.3C11 6.5 10.4 4.2 9.5 2.5M9.5 2.5l3-.5"/>`)}</span>`,
+    // 回退箭头：生成一个反向提交
+    revert: `<span class="mi-revert">${kTreeIcon(`<path d="M3 6.5h7a3.5 3.5 0 0 1 0 7H6.5M5.5 4 3 6.5 5.5 9"/>`)}</span>`,
 };
 
 function renderBranches(): void {
@@ -1636,9 +1640,10 @@ function onRowContext(e: MouseEvent): void {
                   {
                       label: "与本地版本比较",
                       run: () => post({ type: "compareWithWorking", ref: c.hash, path: pathInCommit(c.hash), workingPath: historyPath() }),
+                      icon: kMenuIcons.compare,
                   },
                   // 与提交无关：本地文件 ↔ 所选分支里的同一文件
-                  { label: "本地文件与分支比较…", run: () => post({ type: "compareWithBranch", path: historyPath() }) },
+                  { label: "本地文件与分支比较…", run: () => post({ type: "compareWithBranch", path: historyPath() }), icon: kMenuIcons.compare },
                   "-",
               ] as MenuItem[])
             : []),
@@ -1647,8 +1652,8 @@ function onRowContext(e: MouseEvent): void {
         { label: "检出此提交（游离 HEAD）", run: act("checkoutRevision") },
         "-",
         ...mergeItems(c),
-        { label: "Cherry-pick 到当前分支", run: act("cherryPick") },
-        { label: "Revert", run: act("revert") },
+        { label: "Cherry-pick 到当前分支", run: act("cherryPick"), icon: kMenuIcons.cherryPick },
+        { label: "Revert", run: act("revert"), icon: kMenuIcons.revert },
         // 根提交、合并提交、不在当前分支上的提交由扩展端按真实提交校验并提示
         { label: "撤销提交（保留改动）…", run: act("undoCommit") },
         // 压缩：Ctrl 选中两个提交时压缩两者之间（含两端）的提交，否则从这个提交压缩到 HEAD
@@ -1678,16 +1683,16 @@ function mergeItems(c: Commit): MenuItem[] {
             const send = (action: BranchAction) => () => post({ type: "branchAction", action, ref: l.branch!, remote: l.kind === "remote" });
             const items: MenuItem[] = [];
             if (intoCurrent && l.branch !== cur) {
-                items.push({ label: `合并 ${l.branch} 到 ${cur}`, run: send("mergeIntoCurrent") });
+                items.push({ label: `合并 ${l.branch} 到 ${cur}`, run: send("mergeIntoCurrent"), icon: kMenuIcons.merge });
             }
-            items.push({ label: `合并 ${l.branch} 到其他分支…`, run: send("mergeIntoOther") });
+            items.push({ label: `合并 ${l.branch} 到其他分支…`, run: send("mergeIntoOther"), icon: kMenuIcons.merge });
             return items;
         });
     }
     const send = (action: CommitAction) => () => post({ type: "commitAction", action, hash: c.hash, subject: c.subject });
     return [
-        ...(intoCurrent ? [{ label: `合并到此提交为止 → ${cur}`, run: send("mergeIntoCurrent") }] : []),
-        { label: "合并到此提交为止 → 其他分支…", run: send("mergeIntoOther") },
+        ...(intoCurrent ? [{ label: `合并到此提交为止 → ${cur}`, run: send("mergeIntoCurrent"), icon: kMenuIcons.merge }] : []),
+        { label: "合并到此提交为止 → 其他分支…", run: send("mergeIntoOther"), icon: kMenuIcons.merge },
     ];
 }
 
@@ -2711,11 +2716,13 @@ function onDetailsContext(e: MouseEvent): void {
             label: "与本地版本比较",
             run: () => post({ type: "compareWithWorking", ref: file.rightRef ?? d.to, path: file.path, workingPath: workingPathOf(file, d) }),
             disabled: file.status === "D" || d.to === kWorkingTree,
+            icon: kMenuIcons.compare,
         },
         {
             label: "本地文件与分支比较…",
             run: () => post({ type: "compareWithBranch", path: workingPathOf(file, d) }),
             disabled: file.status === "D",
+            icon: kMenuIcons.compare,
         },
         "-",
         { label: "只看此文件的历史", run: () => {

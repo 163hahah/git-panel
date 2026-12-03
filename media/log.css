@@ -1521,6 +1521,14 @@ button:hover {
     color: var(--vscode-charts-orange, #d18616);
 }
 
+.mi-cherry {
+    color: var(--vscode-charts-purple, #b180d7);
+}
+
+.mi-revert {
+    color: var(--vscode-charts-yellow, #cca700);
+}
+
 .menu-item:hover {
     background: var(--vscode-menu-selectionBackground, var(--sel-active-bg));
     color: var(--vscode-menu-selectionForeground, var(--sel-active-fg));
