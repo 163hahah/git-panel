@@ -1960,6 +1960,7 @@ function renderDetails(): void {
             `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
             (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
             (f.oldPath ? `<span class="dim f-old">← ${esc(f.oldPath)}</span>` : "") +
+            (d.to === kWorkingTree && pickable(f) ? fileActsHtml(f) : "") +
             `</div>`
         );
     };
@@ -2156,7 +2157,7 @@ function updateCommitButton(): void {
             : "打开源代码管理填写提交信息；Ctrl / Shift 点击多选文件后，可只暂存并提交这些文件";
 }
 
-/** 按 pickedFiles 更新文件行的选中样式（不重绘整个列表） */
+/** 按 pickedFiles 更新文件行的选中样式和悬停按钮的提示（不重绘整个列表） */
 function syncPickedDom(): void {
     const d = details;
     $("details")
@@ -2164,8 +2165,48 @@ function syncPickedDom(): void {
         .forEach((n) => {
             const f = d?.files[Number(n.dataset.f)];
             n.classList.toggle("picked", !!f && pickedFiles.has(f.path));
+            if (f) {
+                n.querySelectorAll<HTMLElement>("[data-fact]").forEach((a) => (a.title = fileActTitle(a.dataset.fact as FileAct, f)));
+            }
         });
     updateCommitButton();
+}
+
+/** 未提交的改动里文件行悬停时的快捷按钮 */
+type FileAct = "open" | "rollback" | "commit";
+
+const kFileActIcons: Record<FileAct, string> = {
+    open: kTreeIcon(`<path d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"/><path d="M9 2.5V6h3.5"/>`),
+    rollback: kTreeIcon(`<path d="M3.5 6.5H10a3 3 0 0 1 0 6H7"/><path d="M6 3.5 3 6.5l3 3"/>`),
+    commit: kTreeIcon(`<path d="M3 8.5l3 3 7-7"/>`),
+};
+
+/** 悬停按钮作用的文件：这一行在多选里时是全部选中的文件，否则只是这一行（与右键菜单一致） */
+function fileActTargets(f: ChangedFile): ChangedFile[] {
+    if (!details || !pickedFiles.has(f.path)) {
+        return [f];
+    }
+    return details.files.filter((x) => pickedFiles.has(x.path) && pickable(x));
+}
+
+function fileActTitle(act: FileAct, f: ChangedFile): string {
+    if (act === "open") {
+        return f.status === "D" ? "文件已删除，无法打开" : "打开工作区中的文件";
+    }
+    const n = pickedFiles.has(f.path) ? fileActTargets(f).length : 1;
+    const what = n > 1 ? `选中的 ${n} 个文件` : "此文件";
+    return act === "rollback" ? `回滚${what}…（会先确认）` : `提交${what}…：暂存后打开源代码管理`;
+}
+
+function fileActsHtml(f: ChangedFile): string {
+    const acts: FileAct[] = ["open", "rollback", "commit"];
+    return (
+        `<span class="f-acts">` +
+        acts
+            .map((a) => `<span class="f-act${a === "open" && f.status === "D" ? " disabled" : ""}" data-fact="${a}" title="${esc(fileActTitle(a, f))}">${kFileActIcons[a]}</span>`)
+            .join("") +
+        `</span>`
+    );
 }
 
 /** 可以多选和批量操作的文件：未解决的冲突文件有自己的处理方式，不参与 */
@@ -2337,6 +2378,20 @@ function onDetailsClick(e: MouseEvent): void {
         const s = findStash(selectedStash);
         if (s && e.type === "click") {
             post({ type: "stashAction", action: stashAct.dataset.stashAct as StashAction, ref: s.ref, hash: s.hash });
+        }
+        return;
+    }
+    // 未提交的改动：文件行悬停按钮（打开 / 回滚 / 提交）
+    const fact = target.closest<HTMLElement>("[data-fact]");
+    if (fact) {
+        const f = fileFromEvent(e);
+        if (e.type === "click" && f && details && !fact.classList.contains("disabled")) {
+            const act = fact.dataset.fact as FileAct;
+            if (act === "open") {
+                post({ type: "openWorkingFile", path: f.path });
+            } else {
+                postFilesAction(act, fileActTargets(f));
+            }
         }
         return;
     }

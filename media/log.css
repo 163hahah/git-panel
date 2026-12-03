@@ -927,6 +927,61 @@ button:hover {
     background: var(--sel-bg);
 }
 
+/* 未提交的改动：文件行悬停时浮在行尾的快捷按钮。绝对定位盖住行尾（如平铺模式的目录名），
+   不占布局，悬停时文件名不会被挤动；背景叠一层行的悬停 / 选中色，看起来与整行一致 */
+.f-item.file {
+    position: relative;
+}
+
+.f-acts {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: none;
+    align-items: center;
+    gap: 1px;
+    padding: 0 4px 0 8px;
+    background: linear-gradient(var(--hover), var(--hover)), var(--vscode-panel-background, var(--vscode-editor-background));
+}
+
+.f-item.file:hover .f-acts {
+    display: inline-flex;
+}
+
+.f-item.focused .f-acts,
+.f-item.picked .f-acts {
+    background: linear-gradient(var(--sel-bg), var(--sel-bg)), var(--vscode-panel-background, var(--vscode-editor-background));
+}
+
+.f-act {
+    width: 20px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 3px;
+    color: var(--vscode-icon-foreground, currentColor);
+}
+
+.f-act:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+}
+
+.f-act.disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.f-act.disabled:hover {
+    background: none;
+}
+
+.f-act svg {
+    width: 14px;
+    height: 14px;
+}
+
 /* 未提交的改动：文件列表标题栏的「提交…」，与旁边的树形 / 平铺切换同高 */
 .files-commit {
     flex-shrink: 0;
