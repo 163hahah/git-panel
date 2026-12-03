@@ -934,9 +934,71 @@ button:hover {
     background: var(--hover);
 }
 
-.f-item.focused,
-.f-item.picked {
+/* 勾选的文件只靠勾选框表示，不整行高亮，否则全选后看不出正在查看的是哪个文件 */
+.f-item.focused {
     background: var(--sel-bg);
+}
+
+/* 未提交的改动：文件 / 目录 / 标题栏全选的勾选框。
+   未勾选是淡色描边的空框，勾选 / 部分勾选用主题的强调色（主按钮色）填充，与面板里的「树形」等选中态同一色系 */
+.f-check,
+.f-check-gap {
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+}
+
+.f-check {
+    --check-accent: var(--vscode-button-background, var(--vscode-focusBorder));
+    --check-mark: var(--vscode-button-foreground, #fff);
+    position: relative;
+    box-sizing: border-box;
+    border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground) 35%, transparent);
+    background: transparent;
+    cursor: pointer;
+    transition: background-color 0.1s, border-color 0.1s;
+}
+
+.f-check:hover {
+    border-color: var(--check-accent);
+    background: color-mix(in srgb, var(--check-accent) 15%, transparent);
+}
+
+.f-check.on,
+.f-check.mixed {
+    border-color: var(--check-accent);
+    background: var(--check-accent);
+}
+
+.f-check.on:hover,
+.f-check.mixed:hover {
+    background: var(--vscode-button-hoverBackground, var(--check-accent));
+}
+
+/* 对勾：只保留右、下两条边再旋转 */
+.f-check.on::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1px;
+    width: 3px;
+    height: 7px;
+    border: solid var(--check-mark);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+/* 部分勾选：一条横线 */
+.f-check.mixed::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 5px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--check-mark);
 }
 
 /* 未提交的改动：「已暂存」标签，用源代码管理的「新增」绿 */
@@ -1007,8 +1069,7 @@ button:hover {
     display: inline-flex;
 }
 
-.f-item.focused .f-acts,
-.f-item.picked .f-acts {
+.f-item.focused .f-acts {
     background: linear-gradient(var(--sel-bg), var(--sel-bg)), var(--vscode-panel-background, var(--vscode-editor-background));
 }
 
@@ -1038,6 +1099,27 @@ button:hover {
 .f-act svg {
     width: 14px;
     height: 14px;
+}
+
+/* 未提交的改动：标题栏里固定显示的批量操作按钮（暂存 / 取消暂存 / Stash / 回滚），没勾选文件时置灰 */
+.pick-acts {
+    display: inline-flex;
+    flex-shrink: 0;
+    gap: 4px;
+}
+
+.pick-acts .text-btn {
+    height: auto;
+    padding: 0 6px;
+    border-color: var(--border);
+    font-size: 0.9em;
+    line-height: inherit;
+}
+
+.pick-acts .text-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+    background: none;
 }
 
 /* 未提交的改动：文件列表标题栏的「提交…」，与旁边的树形 / 平铺切换同高 */

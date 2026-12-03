@@ -114,8 +114,12 @@ const collapsedDirs = new Set<string>();
 let showAllFiles = false;
 /** 当前高亮（已打开 diff）的文件，`from|to|path` */
 let focusedFile: string | undefined;
-/** 「未提交的改动」里选中的文件路径（Ctrl / Shift 点击多选），右键菜单和「提交…」按它们操作 */
-const pickedFiles = new Set<string>();
+/**
+ * 「未提交的改动」里勾选的文件路径（勾选框或 Ctrl / Shift 点击），批量操作栏、右键菜单和「提交…」按它们操作。
+ * 每个仓库各记一份，切到别的提交或别的仓库再回来仍保留；收到新的改动列表时去掉已不存在的文件。
+ */
+let pickedFiles = new Set<string>();
+const pickedByRepo = new Map<string, Set<string>>();
 /** Shift 点击范围选择的起点 */
 let pickAnchor: string | undefined;
 
@@ -1548,11 +1552,7 @@ function requestDetails(): void {
     collapsedDirs.clear();
     showAllFiles = false;
     focusedFile = undefined;
-    // 未提交的改动刷新时保留多选（收到新列表后再去掉已不存在的文件）
-    if (selected[0] !== kUncommitted) {
-        pickedFiles.clear();
-        pickAnchor = undefined;
-    }
+    // 勾选不在这里清空：切到别的提交再回到「未提交的改动」时仍保留（收到新列表后再去掉已不存在的文件）
     pendingEditorDiff = undefined;
     diffError = undefined;
     renderDetails();
@@ -2102,6 +2102,7 @@ function renderDetails(): void {
         const statusTitle = f.untracked ? "未跟踪的新文件" : f.status === "U" ? "冲突，单击打开解决" : kStatusText[f.status] ?? f.status;
         return (
             `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}${d.to === kWorkingTree && pickedFiles.has(f.path) ? " picked" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
+            (d.to === kWorkingTree && pickable(f) ? checkHtml(pickedFiles.has(f.path) ? "on" : "off", "data-check", "勾选此文件") : "") +
             `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
             (f.staged === "full" ? `<span class="f-staged" title="最新改动已全部加入暂存区">已暂存</span>` : "") +
             (f.side && d.compare ? sideTag(f.side) : "") +
@@ -2138,6 +2139,8 @@ function renderDetails(): void {
                   `<a data-cact="theirs" title="整个文件用${sides.theirs}的版本">用${sides.theirs}</a>`;
             return (
                 `<div class="f-item file conflict-row s-${c.resolved ? f.status : "U"}${c.resolved ? " resolved" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}" data-f="${d.files.indexOf(f)}" title="${esc(f.path)}\n${tip}">` +
+                // 已解决的冲突文件可以和其他改动一起勾选提交；未解决的占同样宽度，文件名保持对齐
+                (c.resolved ? checkHtml(pickedFiles.has(f.path) ? "on" : "off", "data-check", "勾选此文件") : `<span class="f-check-gap"></span>`) +
                 `<span class="f-status">${c.resolved ? "✓" : "U"}</span><span class="f-name">${esc(fname)}</span>` +
                 (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
                 `<span class="c-kind">${esc(conflictKindText(c.kind, opKind))}</span>` +
@@ -2175,7 +2178,8 @@ function renderDetails(): void {
         const walk = (node: DirNode, depth: number) => {
             for (const dir of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
                 const collapsed = collapsedDirs.has(dir.path);
-                lines.push(`<div class="f-item dir" data-dir="${esc(dir.path)}" style="padding-left:${6 + depth * 14}px"><span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="f-name">${esc(dir.name)}</span></div>`);
+                const dirCheck = d.to === kWorkingTree ? checkHtml(checkState(dirFiles(d, dir.path)), "data-check", "勾选 / 取消勾选此目录下的全部文件") : "";
+                lines.push(`<div class="f-item dir" data-dir="${esc(dir.path)}" style="padding-left:${6 + depth * 14}px">${dirCheck}<span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="f-name">${esc(dir.name)}</span></div>`);
                 if (!collapsed) {
                     walk(dir, depth + 1);
                 }
@@ -2224,7 +2228,7 @@ function renderDetails(): void {
     if (d.to === kWorkingTree) {
         info = `
 <div class="commit-info">
-  <div class="dim">单击文件查看与 HEAD 的差异，Ctrl / Shift 点击可多选；右键文件或目录可提交、回滚、Stash、加入 .gitignore${unresolved.length ? "。冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键提交列表里的这一行可 Stash 或丢弃全部改动。</div>
+  <div class="dim">单击文件查看与 HEAD 的差异；勾选（或 Ctrl / Shift 点击）多个文件后，「提交…」、悬停按钮和右键菜单都对勾选的文件操作，标题栏的勾选框可一键全选；右键文件或目录可提交、回滚、Stash、加入 .gitignore${unresolved.length ? "。冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键提交列表里的这一行可 Stash 或丢弃全部改动。</div>
 </div>`;
     } else if (stash) {
         const { text, branch } = stashText(stash);
@@ -2287,9 +2291,12 @@ function renderDetails(): void {
 </div>`;
     }
 
+    const checkable = d.to === kWorkingTree ? checkableFiles(d) : [];
     el.innerHTML = `
-<div class="files-header"><span class="files-title">${filesHeader}</span>` +
-        (d.to === kWorkingTree ? `<button class="text-btn files-commit" data-commit-files></button>` : "") +
+<div class="files-header">` +
+        (checkable.length ? checkHtml(checkState(checkable), "data-check-all", "全选 / 取消全选") : "") +
+        `<span class="files-title">${filesHeader}</span>` +
+        (d.to === kWorkingTree ? pickActsHtml() + `<button class="text-btn files-commit" data-commit-files></button>` : "") +
         (d.compare?.mergeBase ? compareModeTabs(d.compare) : "") +
         `<span class="files-mode" title="改动文件的显示方式">` +
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
@@ -2297,8 +2304,9 @@ function renderDetails(): void {
 <div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
 ${info ? `<div class="info-splitter" title="拖动调整高度，双击恢复默认"></div>` : ""}
 ${info}`;
-    applyInfoHeight();
     updateCommitButton();
+    updatePickBar();
+    applyInfoHeight();
     el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -2337,32 +2345,145 @@ function compareCommitsTitle(c: NonNullable<DetailsPayload["compare"]>): string 
           : `提交列表只显示 ${c.base} 有、${c.ref} 没有的提交`;
 }
 
-/** 「提交…」按钮：多选了文件时暂存这些文件再打开源代码管理，否则只打开源代码管理 */
+/** 「提交…」按钮：勾选了文件时暂存这些文件再打开源代码管理，否则只打开源代码管理 */
 function updateCommitButton(): void {
     const btn = $("details").querySelector<HTMLElement>("[data-commit-files]");
     if (!btn) {
         return;
     }
     const n = pickedFiles.size;
-    btn.textContent = n > 1 ? `提交选中的 ${n} 个文件…` : "提交…";
-    btn.title =
-        n > 1
-            ? "暂存选中的文件，然后在源代码管理里填写提交信息"
-            : "打开源代码管理填写提交信息；Ctrl / Shift 点击多选文件后，可只暂存并提交这些文件";
+    btn.textContent = n ? `提交勾选的 ${n} 个文件…` : "提交…";
+    btn.title = n
+        ? "暂存勾选的文件，然后在源代码管理里填写提交信息"
+        : "打开源代码管理填写提交信息；勾选文件后，可只暂存并提交这些文件";
 }
 
-/** 按 pickedFiles 更新文件行的选中样式和悬停按钮的提示（不重绘整个列表） */
+/** 未提交的改动：标题栏里固定显示的批量操作按钮，作用于勾选的文件，没勾选时置灰 */
+type PickAct = "stage" | "unstage" | "stash" | "rollback";
+
+const kPickActs: [PickAct, string, string][] = [
+    ["stage", "暂存", "把勾选文件的最新改动加入暂存区"],
+    ["unstage", "取消暂存", "把勾选的文件移出暂存区，改动保留在工作区"],
+    ["stash", "Stash…", "只把勾选的文件存入 stash"],
+    ["rollback", "回滚…", "丢弃勾选文件的改动，恢复到 HEAD（会先确认）"],
+];
+
+function pickedTargets(): ChangedFile[] {
+    return details ? details.files.filter((f) => pickedFiles.has(f.path) && pickable(f)) : [];
+}
+
+/** 按钮只占位，置灰状态和提示由 updatePickBar 按当前勾选设置 */
+function pickActsHtml(): string {
+    return (
+        `<span class="pick-acts">` +
+        kPickActs.map(([act, text]) => `<button class="text-btn${act === "rollback" ? " danger" : ""}" data-pick-act="${act}" disabled>${text}</button>`).join("") +
+        `</span>`
+    );
+}
+
+function updatePickBar(): void {
+    const files = pickedTargets();
+    $("details")
+        .querySelectorAll<HTMLButtonElement>("button[data-pick-act]")
+        .forEach((b) => {
+            const act = b.dataset.pickAct as PickAct;
+            // 与右键菜单一致：全部已暂存时「暂存」置灰；暂存区里没有这些文件的任何内容时「取消暂存」置灰
+            b.disabled =
+                !files.length ||
+                (act === "stage" && files.every((f) => f.staged === "full")) ||
+                (act === "unstage" && !files.some((f) => f.staged));
+            const title = kPickActs.find(([a]) => a === act)![2];
+            b.title = files.length ? `${title}（${files.length} 个文件）` : "先勾选文件";
+        });
+}
+
+type CheckState = "on" | "off" | "mixed";
+
+/** 未提交的改动里的勾选框（文件、目录、标题栏全选共用）；mixed 为部分勾选 */
+function checkHtml(state: CheckState, attr: string, title: string): string {
+    return `<span class="f-check ${state}" ${attr} role="checkbox" aria-checked="${state === "mixed" ? "mixed" : state === "on"}" title="${esc(title)}"></span>`;
+}
+
+function setCheck(el: HTMLElement, state: CheckState): void {
+    el.classList.remove("on", "off", "mixed");
+    el.classList.add(state);
+    el.setAttribute("aria-checked", state === "mixed" ? "mixed" : String(state === "on"));
+}
+
+/** 一组文件的勾选状态：全部勾选 / 部分勾选 / 都没勾选 */
+function checkState(files: ChangedFile[]): CheckState {
+    const n = files.filter((f) => pickedFiles.has(f.path)).length;
+    return !n ? "off" : n === files.length ? "on" : "mixed";
+}
+
+/** 可勾选的全部文件（标题栏全选的范围） */
+function checkableFiles(d: DetailsPayload): ChangedFile[] {
+    return d.files.filter(pickable);
+}
+
+/** 目录下的改动文件（含折叠起来看不见的）；目录树只由冲突分组以外的文件构成 */
+function dirFiles(d: DetailsPayload, dir: string): ChangedFile[] {
+    return d.files.filter((f) => !f.conflict && f.path.startsWith(dir + "/"));
+}
+
+/** 点击勾选框：文件切换自身；目录、全选在「全部已勾选」时全部取消，否则全部勾选 */
+function onCheckClick(e: MouseEvent, check: HTMLElement): void {
+    const d = details;
+    if (!d) {
+        return;
+    }
+    const file = check.hasAttribute("data-check-all") ? undefined : fileFromEvent(e);
+    if (file) {
+        if (pickedFiles.has(file.path)) {
+            pickedFiles.delete(file.path);
+        } else {
+            pickedFiles.add(file.path);
+        }
+        pickAnchor = file.path;
+    } else {
+        const dir = check.closest<HTMLElement>("[data-dir]")?.dataset.dir;
+        const files = dir === undefined ? checkableFiles(d) : dirFiles(d, dir);
+        const uncheck = checkState(files) === "on";
+        for (const f of files) {
+            if (uncheck) {
+                pickedFiles.delete(f.path);
+            } else {
+                pickedFiles.add(f.path);
+            }
+        }
+    }
+    syncPickedDom();
+}
+
+/** 按 pickedFiles 更新文件 / 目录 / 全选的勾选框和悬停按钮的提示（不重绘整个列表） */
 function syncPickedDom(): void {
     const d = details;
-    $("details")
-        .querySelectorAll<HTMLElement>(".f-item.file[data-f]")
-        .forEach((n) => {
-            const f = d?.files[Number(n.dataset.f)];
-            n.classList.toggle("picked", !!f && pickedFiles.has(f.path));
-            if (f) {
-                n.querySelectorAll<HTMLElement>("[data-fact]").forEach((a) => (a.title = fileActTitle(a.dataset.fact as FileAct, f)));
+    const el = $("details");
+    el.querySelectorAll<HTMLElement>(".f-item.file[data-f]").forEach((n) => {
+        const f = d?.files[Number(n.dataset.f)];
+        const on = !!f && pickedFiles.has(f.path);
+        n.classList.toggle("picked", on);
+        const check = n.querySelector<HTMLElement>("[data-check]");
+        if (check) {
+            setCheck(check, on ? "on" : "off");
+        }
+        if (f) {
+            n.querySelectorAll<HTMLElement>("[data-fact]").forEach((a) => (a.title = fileActTitle(a.dataset.fact as FileAct, f)));
+        }
+    });
+    updatePickBar();
+    if (d) {
+        el.querySelectorAll<HTMLElement>(".f-item.dir[data-dir]").forEach((n) => {
+            const check = n.querySelector<HTMLElement>("[data-check]");
+            if (check) {
+                setCheck(check, checkState(dirFiles(d, n.dataset.dir!)));
             }
         });
+        const all = el.querySelector<HTMLElement>("[data-check-all]");
+        if (all) {
+            setCheck(all, checkState(checkableFiles(d)));
+        }
+    }
     updateCommitButton();
 }
 
@@ -2389,7 +2510,7 @@ function fileActTitle(act: FileAct, f: ChangedFile): string {
         return f.status === "D" ? "文件已删除，无法打开" : "打开工作区中的文件";
     }
     const n = pickedFiles.has(f.path) ? fileActTargets(f).length : 1;
-    const what = n > 1 ? `选中的 ${n} 个文件` : "此文件";
+    const what = n > 1 ? `勾选的 ${n} 个文件` : "此文件";
     switch (act) {
         case "rollback":
             return `回滚${what}…（会先确认）`;
@@ -2418,7 +2539,7 @@ function pickable(f: ChangedFile): boolean {
 }
 
 /**
- * 处理「未提交的改动」里文件的 Ctrl / Shift 点击多选；普通点击时把选中项重置为这一个文件。
+ * 处理「未提交的改动」里文件的 Ctrl / Shift 点击多选（与勾选框是同一份状态）；普通点击只查看差异，不改动勾选。
  * 返回 true 表示已作为多选处理，不再打开差异。
  */
 function pickOnClick(e: MouseEvent, file: ChangedFile): boolean {
@@ -2451,10 +2572,7 @@ function pickOnClick(e: MouseEvent, file: ChangedFile): boolean {
             return true;
         }
     }
-    pickedFiles.clear();
-    pickedFiles.add(file.path);
     pickAnchor = file.path;
-    syncPickedDom();
     return false;
 }
 
@@ -2611,7 +2729,24 @@ function onDetailsClick(e: MouseEvent): void {
     if (target.closest("[data-commit-files]")) {
         if (e.type === "click" && details) {
             const d = details;
-            post({ type: "workingFilesAction", action: "commit", paths: pickedFiles.size > 1 ? d.files.filter((f) => pickedFiles.has(f.path)).map((f) => f.path) : [] });
+            post({ type: "workingFilesAction", action: "commit", paths: d.files.filter((f) => pickedFiles.has(f.path) && pickable(f)).map((f) => f.path) });
+        }
+        return;
+    }
+    // 未提交的改动：标题栏的批量操作按钮
+    const pickAct = target.closest<HTMLButtonElement>("button[data-pick-act]");
+    if (pickAct) {
+        const files = pickedTargets();
+        if (e.type === "click" && !pickAct.disabled && files.length) {
+            postFilesAction(pickAct.dataset.pickAct as PickAct, files);
+        }
+        return;
+    }
+    // 未提交的改动：勾选框（文件 / 目录 / 标题栏全选），放在目录折叠之前，点目录的勾选框不折叠目录
+    const check = target.closest<HTMLElement>("[data-check], [data-check-all]");
+    if (check) {
+        if (e.type === "click" && details?.to === kWorkingTree) {
+            onCheckClick(e, check);
         }
         return;
     }
@@ -2669,8 +2804,7 @@ function onDetailsContext(e: MouseEvent): void {
     if (dirEl && details?.to === kWorkingTree) {
         e.preventDefault();
         const dir = dirEl.dataset.dir!;
-        // 目录树只由冲突分组以外的文件构成
-        const files = details.files.filter((f) => !f.conflict && f.path.startsWith(dir + "/"));
+        const files = dirFiles(details, dir);
         if (files.length) {
             showMenu(e.clientX, e.clientY, [...workingFilesMenu(files, `此目录下的 ${files.length} 个文件`, [dir]), "-", { label: "复制相对路径", run: () => copy(dir) }]);
         }
@@ -2682,17 +2816,11 @@ function onDetailsContext(e: MouseEvent): void {
     }
     e.preventDefault();
     const d = details;
-    // 未提交的改动：右键已选中的文件时对全部选中项操作，否则改为只选中这一个
+    // 未提交的改动：右键已勾选的文件时对全部勾选项操作，否则只对这一个文件操作（不改动勾选，与悬停按钮一致）
     let working: MenuItem[] = [];
     if (d.to === kWorkingTree && pickable(file)) {
-        if (!pickedFiles.has(file.path)) {
-            pickedFiles.clear();
-            pickedFiles.add(file.path);
-            pickAnchor = file.path;
-            syncPickedDom();
-        }
-        const files = d.files.filter((f) => pickedFiles.has(f.path) && pickable(f));
-        working = [...workingFilesMenu(files, files.length > 1 ? `选中的 ${files.length} 个文件` : "此文件"), "-"];
+        const files = fileActTargets(file);
+        working = [...workingFilesMenu(files, files.length > 1 ? `勾选的 ${files.length} 个文件` : "此文件"), "-"];
     }
     if (file.conflict && !file.conflict.resolved) {
         const sides = kConflictSides[refs?.operation?.kind ?? "merge"];
@@ -2747,6 +2875,12 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             pinned = m.pinned;
             renderToolbar();
             if (changed) {
+                // 换成这个仓库自己的那份勾选
+                pickedFiles = (current && pickedByRepo.get(current)) || new Set<string>();
+                if (current) {
+                    pickedByRepo.set(current, pickedFiles);
+                }
+                pickAnchor = undefined;
                 refs = undefined;
                 filter = emptyFilter();
                 syncFilterInputs();

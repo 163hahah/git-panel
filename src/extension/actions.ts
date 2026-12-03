@@ -1,3 +1,4 @@
+import { lstat } from "fs/promises";
 import * as path from "path";
 import * as vscode from "vscode";
 import type {
@@ -1356,12 +1357,43 @@ export class Actions {
             ? ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]
             : ["--literal-pathspecs", "restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"];
         try {
-            await this.git.exec(root, args, { input: Actions.pathsOf(files).join("\0") });
+            const paths = await this.matchablePaths(root, Actions.pathsOf(files), stage);
+            if (paths.length) {
+                await this.git.exec(root, args, { input: paths.join("\0") });
+            }
         } catch (e) {
             await this.showFailure(root, stage ? "暂存" : "取消暂存", e);
         } finally {
             this.host.refresh();
         }
+    }
+
+    /**
+     * 去掉 git add / git restore --staged 匹配不到的路径：只要有一个路径匹配不到，整条命令就报
+     * 「pathspec did not match」失败。例如已暂存删除的文件（工作区、暂存区都没有了）再暂存；
+     * 取消暂存时混进了未跟踪的新文件（暂存区、HEAD 都没有）。这些路径本来就无事可做，跳过即可。
+     * 暂存：工作区存在或暂存区有；取消暂存：暂存区有或 HEAD 有。
+     */
+    private async matchablePaths(root: string, paths: string[], stage: boolean): Promise<string[]> {
+        const inIndex = await this.existsAt(root, paths, ":");
+        const inHead = stage ? [] : await this.existsAt(root, paths, "HEAD:");
+        const onDisk = (p: string) =>
+            lstat(path.join(root, p)).then(
+                () => true,
+                () => false
+            );
+        const keep = await Promise.all(paths.map(async (p, i) => inIndex[i] || (stage ? await onDisk(p) : inHead[i])));
+        return paths.filter((_, i) => keep[i]);
+    }
+
+    /** 逐个查路径在暂存区（":"）或 HEAD（"HEAD:"）里是否存在 */
+    private async existsAt(root: string, paths: string[], rev: ":" | "HEAD:"): Promise<boolean[]> {
+        if (!paths.length) {
+            return [];
+        }
+        const out = await this.git.exec(root, ["cat-file", "--batch-check=%(objecttype)"], { input: paths.map((p) => `${rev}${p}\n`).join("") });
+        const types = out.split("\n");
+        return paths.map((_, i) => !!types[i] && !types[i].endsWith("missing"));
     }
 
     /** 文件涉及的全部路径：重命名 / 复制还要带上原路径 */
@@ -1473,7 +1505,30 @@ export class Actions {
             args.push("-m", message.trim());
         }
         args.push("--pathspec-from-file=-", "--pathspec-file-nul");
-        await this.run(root, `Stash ${files.length} 个文件`, args, { input: Actions.pathsOf(files).join("\0") });
+        // git stash push 只认暂存区里有的路径（未跟踪文件另算），已暂存删除的文件会让整条命令报 pathspec did not match。
+        // 这类文件先按 HEAD 放回暂存区（变成未暂存的删除），stash 就能带上这个删除；暂存区和 HEAD 都没有的路径直接跳过
+        const all = Actions.pathsOf(files);
+        const matchable = new Set(await this.matchablePaths(root, all, true));
+        const gone = all.filter((p) => !matchable.has(p));
+        const goneInHead = await this.existsAt(root, gone, "HEAD:");
+        const restore = gone.filter((_, i) => goneInHead[i]);
+        const paths = all.filter((p) => matchable.has(p) || restore.includes(p));
+        if (!paths.length) {
+            void vscode.window.showInformationMessage("选中的文件已没有可以 Stash 的改动。");
+            this.host.refresh();
+            return;
+        }
+        if (
+            restore.length &&
+            !(await this.run(root, "准备 Stash 已暂存的删除", ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+                input: restore.join("\0"),
+                refresh: false,
+            }))
+        ) {
+            this.host.refresh();
+            return;
+        }
+        await this.run(root, `Stash ${files.length} 个文件`, args, { input: paths.join("\0") });
     }
 
     /**
@@ -1529,11 +1584,15 @@ export class Actions {
      */
     private async stageForCommit(root: string, files: ChangedFile[]): Promise<void> {
         const paths = Actions.pathsOf(files);
-        const ok = await this.run(root, `暂存 ${files.length} 个文件`, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
-            input: paths.join("\0"),
-        });
-        if (!ok) {
-            return;
+        // 已暂存删除等匹配不到的路径跳过，全部都已暂存时直接打开源代码管理
+        const toAdd = await this.matchablePaths(root, paths, true);
+        if (toAdd.length) {
+            const ok = await this.run(root, `暂存 ${files.length} 个文件`, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+                input: toAdd.join("\0"),
+            });
+            if (!ok) {
+                return;
+            }
         }
         await vscode.commands.executeCommand("workbench.view.scm");
         const mine = new Set(paths);
