@@ -1,5 +1,6 @@
 import type {
     BranchAction,
+    BranchCompareMode,
     ChangedFile,
     Commit,
     CommitAction,
@@ -207,15 +208,20 @@ function copy(text: string): void {
 
 // ------------------------------------------------------------------ 右键菜单
 
-type MenuItem = { label: string; run: () => void; danger?: boolean; disabled?: boolean } | "-";
+/** icon：菜单项前的图标（kMenuIcons 中的 HTML），用于区分容易点错的相邻项 */
+type MenuItem = { label: string; run: () => void; danger?: boolean; disabled?: boolean; icon?: string } | "-";
 
 function showMenu(x: number, y: number, items: MenuItem[]): void {
     const menu = $("menu");
+    // 只要有一项带图标，其余项也留出同宽空位，保证文字左对齐
+    const withIcon = items.some((item) => item !== "-" && item.icon);
     menu.innerHTML = items
         .map((item, i) =>
             item === "-"
                 ? `<div class="menu-sep"></div>`
-                : `<div class="menu-item${item.danger ? " danger" : ""}${item.disabled ? " disabled" : ""}" data-i="${i}">${esc(item.label)}</div>`
+                : `<div class="menu-item${item.danger ? " danger" : ""}${item.disabled ? " disabled" : ""}" data-i="${i}">` +
+                  (withIcon ? `<span class="menu-icon">${item.icon ?? ""}</span>` : "") +
+                  `${esc(item.label)}</div>`
         )
         .join("");
     delete menu.dataset.owner;
@@ -572,6 +578,11 @@ function renderBranchChip(): void {
             (push && track.count > 0 ? `<span class="chip-act" data-chip-act="push" title="Push ${esc(track.branch)}">Push</span>` : "") +
             `<span class="chip-x" title="清除分支过滤">×</span>`;
         chip.title = `${push ? "本地有、上游还没有的提交" : "上游有、本地还没有的提交"}\n${filter.branches[0]}`;
+    } else if (filter.branches.length === 1 && filter.branches[0].includes("...")) {
+        // 「比较提交」：两边各自独有的提交
+        const [left, right] = filter.branches[0].split("...");
+        chip.innerHTML = `<span class="chip-text">比较提交：${esc(right)} ⇄ ${esc(left)}</span><span class="chip-x" title="清除分支过滤">×</span>`;
+        chip.title = `${right} 和 ${left} 各自独有的提交\n${filter.branches[0]}`;
     } else {
         chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span><span class="chip-x" title="清除分支过滤">×</span>`;
         chip.title = filter.branches.join("\n");
@@ -708,6 +719,12 @@ const kTreeIcons = {
     compare: kTreeIcon(`<path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13"/>`),
     pull: kTreeIcon(`<path d="M8 2.5v8.5M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/>`),
     push: kTreeIcon(`<path d="M8 13.5V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10"/>`),
+};
+
+/** 右键菜单图标：比较（蓝）与合并（橙）用不同形状 + 颜色，避免误点 */
+const kMenuIcons = {
+    compare: `<span class="mi-compare">${kTreeIcons.compare}</span>`,
+    merge: `<span class="mi-merge">${kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="10" r="1.7"/><path d="M4.5 5.2v5.6M4.5 5.2c0 3 2.6 4.8 5.3 4.8"/>`)}</span>`,
 };
 
 function renderBranches(): void {
@@ -914,13 +931,16 @@ function selectStash(hash: string): void {
     post({ type: "loadDetails", hashes: [hash], stash: true });
 }
 
-/** 分支间文件比较：右侧详情列出 ref 自与 base 分叉以来改动的文件（同 MR 的 Files changed） */
-function compareBranchFiles(ref: string, base: string): void {
+/**
+ * 分支间文件比较：右侧详情列出 ref（A）与 base（B）之间改动的文件。
+ * mode 见 BranchCompareMode：both 两端直接对比；ref / base 只看 A / B 自分叉点以来的改动（同 MR 的 Files changed）
+ */
+function compareBranchFiles(ref: string, base: string, mode: BranchCompareMode): void {
     if (selectedStash) {
         selectedStash = undefined;
         renderBranches();
     }
-    selected = [branchCompareKey(base, ref)];
+    selected = [branchCompareKey(base, ref, mode)];
     renderRows();
     requestDetails();
 }
@@ -930,7 +950,7 @@ function runBranchQuickAction(action: string, ref: string, remote: boolean): voi
     if (action === "viewAhead" || action === "viewBehind") {
         showTrackCommits(ref, action === "viewAhead" ? "push" : "pull");
     } else if (action === "compareFiles") {
-        compareBranchFiles(ref, refs?.headBranch ?? "HEAD");
+        compareBranchFiles(ref, refs?.headBranch ?? "HEAD", "ref");
     } else {
         post({ type: "branchAction", action: action as BranchAction, ref, remote, followCheckout: action === "checkout" });
     }
@@ -1069,9 +1089,9 @@ function branchMenu(ref: string, remote: boolean): MenuItem[] {
     if (!isCurrent) {
         items.push(
             "-",
-            { label: `与 ${cur} 比较文件`, run: () => compareBranchFiles(ref, cur) },
-            { label: `与 ${cur} 比较提交`, run: act("compareWithCurrent") },
-            { label: `合并到 ${cur}`, run: act("mergeIntoCurrent") },
+            { label: `与 ${cur} 比较文件`, run: () => compareBranchFiles(ref, cur, "ref"), icon: kMenuIcons.compare },
+            { label: `与 ${cur} 比较提交`, run: act("compareWithCurrent"), icon: kMenuIcons.compare },
+            { label: `合并到 ${cur}`, run: act("mergeIntoCurrent"), icon: kMenuIcons.merge },
             { label: `将 ${cur} 变基到 ${ref}`, run: act("rebaseCurrentOnto") }
         );
     }
@@ -1080,8 +1100,8 @@ function branchMenu(ref: string, remote: boolean): MenuItem[] {
         items.push("-");
     }
     items.push(
-        { label: "与其他分支比较…", run: act("compareWithOther") },
-        { label: "合并到其他分支…", run: act("mergeIntoOther") },
+        { label: "与其他分支比较…", run: act("compareWithOther"), icon: kMenuIcons.compare },
+        { label: "合并到其他分支…", run: act("mergeIntoOther"), icon: kMenuIcons.merge },
         { label: `将其他分支变基到 ${ref}…`, run: act("rebaseOtherOnto") }
     );
     if (!remote) {
@@ -2027,6 +2047,7 @@ function renderDetails(): void {
             `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}${d.to === kWorkingTree && pickedFiles.has(f.path) ? " picked" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
             `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
             (f.staged === "full" ? `<span class="f-staged" title="最新改动已全部加入暂存区">已暂存</span>` : "") +
+            (f.side && d.compare ? sideTag(f.side) : "") +
             (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
             (f.oldPath ? `<span class="dim f-old">← ${esc(f.oldPath)}</span>` : "") +
             (d.to === kWorkingTree && pickable(f) ? fileActsHtml(f) : "") +
@@ -2118,7 +2139,7 @@ function renderDetails(): void {
             : stash
               ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
               : d.compare
-                ? `<b>${esc(d.compare.ref)}</b> 相对 <b>${esc(d.compare.base)}</b>：${d.files.length} 个文件<a class="files-toggle" data-compare="swap" title="反过来看 ${esc(d.compare.base)} 相对 ${esc(d.compare.ref)} 改了哪些文件">⇄ 反向</a>`
+                ? `<span class="cmp-ab">A</span><b>${esc(d.compare.ref)}</b> ⇄ <span class="cmp-ab">B</span><b>${esc(d.compare.base)}</b>：${d.files.length} 个文件`
                 : d.hashes.length === 2
                 ? `比较 <a data-goto="${d.from}">${d.from.slice(0, 8)}</a> → <a data-goto="${d.to}">${d.to.slice(0, 8)}</a>，${d.files.length} 个文件`
                 : `${d.files.length} 个文件${d.commit && d.commit.parents.length > 1 ? `<span class="dim">（对比第一个父提交）</span>` : ""}`;
@@ -2135,7 +2156,11 @@ function renderDetails(): void {
         filtering && !showAllFiles && d.files.length
             ? `没有改动 ${esc(base)}`
             : d.compare
-              ? `${esc(d.compare.ref)} 自分叉点以来没有文件改动（可能已全部合入 ${esc(d.compare.base)}）`
+              ? d.compare.mode === "both"
+                  ? "两个分支的代码完全相同"
+                  : d.compare.mode === "ref"
+                    ? `A（${esc(d.compare.ref)}）自分叉点以来没有文件改动（可能已全部合入 ${esc(d.compare.base)}）`
+                    : `B（${esc(d.compare.base)}）自分叉点以来没有文件改动`
               : "没有文件改动";
 
     let info = "";
@@ -2160,18 +2185,22 @@ function renderDetails(): void {
   </div>
 </div>`;
     } else if (d.compare) {
-        const { ref, base: against, mergeBase } = d.compare;
+        const { ref, base: against, mergeBase, mode } = d.compare;
+        const explain = !mergeBase
+            ? "两个分支没有共同祖先，只能直接对比两端最新的提交。单击文件查看差异。"
+            : mode === "both"
+              ? "两端直接对比：列出两个分支最新代码中所有不同的文件，单击文件查看「B ↔ A」的差异。标签表示是哪边改的，「都改」的文件合并时最可能冲突。"
+              : mode === "ref"
+                ? "只看 A 从分叉点以来的改动，与 MR 的「Files changed」一致。"
+                : "只看 B 从分叉点以来的改动。";
         info = `
 <div class="commit-info">
-  ${
-      mergeBase
-          ? `<div class="kv"><span class="k">分叉点</span><span class="v mono"><a data-goto="${mergeBase}">${mergeBase.slice(0, 8)}</a></span></div>
-  <div class="dim">列出 ${esc(ref)} 从分叉点以来改动的文件，与 MR 的「Files changed」一致，${esc(against)} 在分叉后的改动不算在内。单击文件查看差异。</div>`
-          : `<div class="dim">两个分支没有共同祖先，直接对比两端最新的提交。单击文件查看差异。</div>`
-  }
+  <div class="kv"><span class="k">A</span><span class="v">${esc(ref)}</span></div>
+  <div class="kv"><span class="k">B</span><span class="v">${esc(against)}</span></div>
+  ${mergeBase ? `<div class="kv"><span class="k">分叉点</span><span class="v mono"><a data-goto="${mergeBase}">${mergeBase.slice(0, 8)}</a></span></div>` : ""}
+  <div class="dim">${explain}</div>
   <div class="stash-actions">
-    <button class="text-btn" data-compare="commits" title="提交列表只显示 ${esc(ref)} 有、${esc(against)} 没有的提交">查看这些提交</button>
-    <button class="text-btn" data-compare="swap">反向比较</button>
+    <button class="text-btn" data-compare="commits" title="${esc(compareCommitsTitle(d.compare))}">查看这些提交</button>
     <button class="text-btn" data-compare="close">关闭</button>
   </div>
 </div>`;
@@ -2204,6 +2233,7 @@ function renderDetails(): void {
     el.innerHTML = `
 <div class="files-header"><span class="files-title">${filesHeader}</span>` +
         (d.to === kWorkingTree ? `<button class="text-btn files-commit" data-commit-files></button>` : "") +
+        (d.compare?.mergeBase ? compareModeTabs(d.compare) : "") +
         `<span class="files-mode" title="改动文件的显示方式">` +
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
         `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>
@@ -2213,6 +2243,41 @@ ${info}`;
     applyInfoHeight();
     updateCommitButton();
     el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
+}
+
+/** 分支比较里文件是哪边改的标签：只标「都改」（可能冲突），A 改 / B 改 每行都有、太花，不显示 */
+function sideTag(side: NonNullable<ChangedFile["side"]>): string {
+    if (side !== "both") {
+        return "";
+    }
+    return `<span class="f-side both" title="A、B 自分叉点以来都改过这个文件，合并时可能冲突">都改</span>`;
+}
+
+/** 分支比较的范围切换：全部（两端直接对比）/ 只看 A 改 / 只看 B 改 */
+function compareModeTabs(c: NonNullable<DetailsPayload["compare"]>): string {
+    const tabs: [BranchCompareMode, string, string][] = [
+        ["both", "全部", "两端直接对比：两个分支最新代码中所有不同的文件"],
+        ["ref", "只看 A 改", `只看 A（${c.ref}）从分叉点以来的改动，同 MR 的 Files changed`],
+        ["base", "只看 B 改", `只看 B（${c.base}）从分叉点以来的改动`],
+    ];
+    return (
+        `<span class="files-mode">` +
+        tabs.map(([m, text, title]) => `<a data-cmp-mode="${m}" class="${c.mode === m ? "active" : ""}" title="${esc(title)}">${text}</a>`).join("") +
+        `</span>`
+    );
+}
+
+/** 「查看这些提交」：全部 = 两边各自独有的提交（A...B），只看一边 = 那一边独有的提交 */
+function compareCommitRange(c: NonNullable<DetailsPayload["compare"]>): string {
+    return c.mode === "both" ? `${c.base}...${c.ref}` : c.mode === "ref" ? `${c.base}..${c.ref}` : `${c.ref}..${c.base}`;
+}
+
+function compareCommitsTitle(c: NonNullable<DetailsPayload["compare"]>): string {
+    return c.mode === "both"
+        ? `提交列表显示两边各自独有的提交（${c.ref} 有 ${c.base} 没有的，以及反过来的）`
+        : c.mode === "ref"
+          ? `提交列表只显示 ${c.ref} 有、${c.base} 没有的提交`
+          : `提交列表只显示 ${c.base} 有、${c.ref} 没有的提交`;
 }
 
 /** 「提交…」按钮：多选了文件时暂存这些文件再打开源代码管理，否则只打开源代码管理 */
@@ -2441,15 +2506,22 @@ function onDetailsClick(e: MouseEvent): void {
         }
         return;
     }
+    const cmpMode = target.closest<HTMLElement>("[data-cmp-mode]");
+    if (cmpMode) {
+        const c = details?.compare;
+        const mode = cmpMode.dataset.cmpMode as BranchCompareMode;
+        if (c && e.type === "click" && mode !== c.mode) {
+            compareBranchFiles(c.ref, c.base, mode);
+        }
+        return;
+    }
     const compareAct = target.closest<HTMLElement>("[data-compare]");
     if (compareAct) {
         const c = details?.compare;
         if (c && e.type === "click") {
             const act = compareAct.dataset.compare;
-            if (act === "swap") {
-                compareBranchFiles(c.base, c.ref);
-            } else if (act === "commits") {
-                setBranchFilter([`${c.base}..${c.ref}`]);
+            if (act === "commits") {
+                setBranchFilter([compareCommitRange(c)]);
             } else {
                 selected = [];
                 requestDetails();
@@ -2760,6 +2832,9 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             return;
         case "filterBranches":
             setBranchFilter(m.branches);
+            return;
+        case "compareBranches":
+            compareBranchFiles(m.ref, m.base, m.mode);
             return;
         case "error":
             loading = false;

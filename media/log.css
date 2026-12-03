@@ -944,6 +944,35 @@ button:hover {
     color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
 }
 
+/* 分支比较：文件是哪边改的。A / B 用中性色，「都改」用警告色提示可能冲突 */
+.f-side {
+    flex-shrink: 0;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 0.8em;
+    line-height: 1.5;
+    --side-color: var(--dim);
+    color: var(--side-color);
+    border: 1px solid color-mix(in srgb, var(--side-color) 45%, transparent);
+}
+
+.f-side.both {
+    --side-color: var(--vscode-editorWarning-foreground, #cca700);
+    background: color-mix(in srgb, var(--side-color) 12%, transparent);
+}
+
+/* 分支比较标题里的 A / B 记号 */
+.cmp-ab {
+    display: inline-block;
+    margin: 0 3px 0 0;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 0.8em;
+    line-height: 1.5;
+    color: var(--dim);
+    border: 1px solid var(--border);
+}
+
 /* 未提交的改动：文件行悬停时浮在行尾的快捷按钮。绝对定位盖住行尾（如平铺模式的目录名），
    不占布局，悬停时文件名不会被挤动；背景叠一层行的悬停 / 选中色，看起来与整行一致 */
 .f-item.file {
@@ -1449,9 +1478,35 @@ button:hover {
 }
 
 .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding: 3px 18px;
     white-space: nowrap;
     cursor: pointer;
+}
+
+/* 菜单项前的图标位（无图标的项也占位，保持对齐） */
+.menu-icon {
+    flex: none;
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+}
+
+.menu-icon > span,
+.menu-icon svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+}
+
+.mi-compare {
+    color: var(--vscode-charts-blue, #3794ff);
+}
+
+.mi-merge {
+    color: var(--vscode-charts-orange, #d18616);
 }
 
 .menu-item:hover {

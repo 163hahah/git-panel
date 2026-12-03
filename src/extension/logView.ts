@@ -157,6 +157,12 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         this.post({ type: "filterBranches", branches });
     }
 
+    /** 右侧详情打开两个分支的文件比较 */
+    compareBranchFiles(ref: string, base: string): void {
+        void vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
+        this.post({ type: "compareBranches", ref, base, mode: "both" });
+    }
+
     /** 打开面板并选中「未提交的改动」，冲突文件在文件列表最上方 */
     showConflicts(): void {
         if (this.view && this.ready) {
@@ -428,16 +434,44 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         }
         const compare = parseBranchCompareKey(hashes[0]);
         if (compare) {
-            // 与 MR 的「Files changed」一致：ref 自分叉点以来的改动（git diff base...ref）。
             // 用解析出的哈希而不是分支名，打开的 diff 不会因为分支之后移动而变化
             const tip = (rev: string) => this.git.exec(root, ["rev-parse", "--verify", `${rev}^{commit}`]).then((s) => s.trim());
-            const [baseHash, to] = await Promise.all([tip(compare.base), tip(compare.ref)]);
-            const mergeBase = await this.git.exec(root, ["merge-base", baseHash, to]).then(
+            const [baseHash, refHash] = await Promise.all([tip(compare.base), tip(compare.ref)]);
+            const mergeBase = await this.git.exec(root, ["merge-base", baseHash, refHash]).then(
                 (s) => s.trim() || undefined,
                 () => undefined
             );
-            const from = mergeBase ?? baseHash;
-            payload = { hashes, from, to, files: await this.git.getChangedFiles(root, from, to), compare: { ...compare, mergeBase } };
+            // both：两端直接对比 B → A；ref / base：从分叉点到 A / B（同 MR 的 Files changed）。
+            // 没有共同祖先时只能两端直接对比，ref / base 退化为 B → A / A → B
+            const [from, to] =
+                compare.mode === "both" || !mergeBase
+                    ? compare.mode === "base"
+                        ? [refHash, baseHash]
+                        : [baseHash, refHash]
+                    : [mergeBase, compare.mode === "ref" ? refHash : baseHash];
+            // 每个文件是哪边改的：分别取两边自分叉点以来改过的路径（含重命名前的路径）
+            const changedPaths = async (end: string) => {
+                const set = new Set<string>();
+                for (const f of await this.git.getChangedFiles(root, mergeBase!, end)) {
+                    set.add(f.path);
+                    if (f.oldPath) {
+                        set.add(f.oldPath);
+                    }
+                }
+                return set;
+            };
+            const [files, refSide, baseSide] = await Promise.all([
+                this.git.getChangedFiles(root, from, to),
+                mergeBase ? changedPaths(refHash) : undefined,
+                mergeBase ? changedPaths(baseHash) : undefined,
+            ]);
+            const touched = (set: Set<string> | undefined, f: ChangedFile) => !!set && (set.has(f.path) || (!!f.oldPath && set.has(f.oldPath)));
+            for (const f of files) {
+                const inRef = touched(refSide, f);
+                const inBase = touched(baseSide, f);
+                f.side = inRef && inBase ? "both" : inRef ? "ref" : inBase ? "base" : undefined;
+            }
+            payload = { hashes, from, to, files, compare: { ...compare, mergeBase } };
             this.post({ type: "details", root, payload });
             return;
         }

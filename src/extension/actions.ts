@@ -146,6 +146,8 @@ export interface ActionHost {
     refresh(): void;
     /** 让日志按这些分支/范围过滤 */
     filterLog(branches: string[]): void;
+    /** 右侧详情打开两个分支的文件比较（两端直接对比） */
+    compareBranchFiles(ref: string, base: string): void;
     toggleFavorite(root: string, ref: string): void;
     /** 打开 Git 面板并定位到「未提交的改动」里的冲突文件 */
     showConflicts(): void;
@@ -425,13 +427,14 @@ export class Actions {
             }
 
             case "compareWithCurrent":
-                await this.compareBranches(ref, current ?? "HEAD");
+                // 两边各自独有的提交一起列出（git log 当前...ref），不再二选一
+                this.host.filterLog([`${current ?? "HEAD"}...${ref}`]);
                 return;
 
             case "compareWithOther": {
                 const base = await this.pickBranch(refs, ref, `选择要与 ${ref} 比较的分支`, true);
                 if (base) {
-                    await this.compareBranches(ref, base);
+                    this.host.compareBranchFiles(ref, base);
                 }
                 return;
             }
@@ -824,19 +827,6 @@ export class Actions {
     }
 
     /** 比较两个分支：按选择把日志过滤为 base..ref 或 ref..base */
-    private async compareBranches(ref: string, base: string): Promise<void> {
-        const pick = await vscode.window.showQuickPick(
-            [
-                { label: `${ref} 有、${base} 没有的提交`, range: `${base}..${ref}` },
-                { label: `${base} 有、${ref} 没有的提交`, range: `${ref}..${base}` },
-            ],
-            { placeHolder: `比较 ${ref} 与 ${base}` }
-        );
-        if (pick) {
-            this.host.filterLog([pick.range]);
-        }
-    }
-
     /**
      * 弹出分支选择：当前分支排最前，其次收藏，其余保持原顺序；exclude（操作的源分支）不列出。
      * 合并 / 变基的目标只能是本地分支，比较时 includeRemote 为 true 同时列出远程分支。

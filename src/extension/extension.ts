@@ -96,6 +96,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         loadRefs: (root) => provider.loadRefs(root),
         refresh: () => provider.refresh(),
         filterLog: (branches) => provider.filterLog(branches),
+        compareBranchFiles: (ref, base) => provider.compareBranchFiles(ref, base),
         toggleFavorite: (root, ref) => provider.toggleFavorite(root, ref),
         showConflicts: () => provider.showConflicts(),
         globalState: context.globalState,

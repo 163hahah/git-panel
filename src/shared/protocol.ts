@@ -177,6 +177,8 @@ export interface ChangedFile {
     conflict?: ConflictInfo;
     /** 暂存状态（仅未提交的改动）：full 改动全部已暂存；partial 暂存后又有未暂存的修改；未暂存时为空 */
     staged?: "full" | "partial";
+    /** 分支比较时这个文件是哪边改的（相对分叉点）：ref = A 改、base = B 改、both = 两边都改；没有分叉点时为空 */
+    side?: "ref" | "base" | "both";
 }
 
 export interface CommitDetails {
@@ -201,15 +203,23 @@ export interface DetailsPayload {
     files: ChangedFile[];
     /** 包含该提交的分支，异步补充 */
     containedIn?: string[];
-    /** 分支间文件比较（hashes 为 branchCompareKey）：files 是 ref 自分叉点以来的改动 */
+    /** 分支间文件比较（hashes 为 branchCompareKey），files 的范围见 BranchCompareMode */
     compare?: BranchCompare;
 }
 
+/**
+ * 分支比较列出哪些文件：
+ * both 两端直接对比（git diff B A，两边的改动都在里面）；
+ * ref 只看 A 自分叉点以来的改动（git diff B...A，同 MR 的 Files changed）；base 只看 B 自分叉点以来的改动。
+ */
+export type BranchCompareMode = "both" | "ref" | "base";
+
 export interface BranchCompare {
-    /** 要看改动的分支 */
+    /** A：要看改动的分支（右键的那个分支） */
     ref: string;
-    /** 对照的分支（通常是当前分支） */
+    /** B：对照的分支 */
     base: string;
+    mode: BranchCompareMode;
     /** 两者的分叉点；没有共同祖先时为空，此时 from 是 base 的最新提交（两端直接对比） */
     mergeBase?: string;
 }
@@ -346,6 +356,8 @@ export type ExtensionMessage =
     /** 颜色主题变了：webview 丢掉已缓存的内嵌对比，重新取（带新配色） */
     | { type: "highlightReset" }
     | { type: "filterBranches"; branches: string[] }
+    /** 在右侧详情打开两个分支的文件比较（「与其他分支比较…」选好分支后） */
+    | { type: "compareBranches"; ref: string; base: string; mode: BranchCompareMode }
     /** 显示某个文件/文件夹的历史；path 为空表示整个仓库 */
     | { type: "showHistory"; root: string; path: string; follow: boolean }
     /** 定位到「未提交的改动」，显示冲突文件 */
@@ -361,17 +373,17 @@ export const kUncommitted = "*uncommitted*";
 /** DetailsPayload.to 取这个值时，右侧是工作区中的文件 */
 export const kWorkingTree = "*working-tree*";
 
-/** 分支间文件比较的伪哈希前缀，后接 JSON [base, ref]，作为 loadDetails 的 hashes[0] */
+/** 分支间文件比较的伪哈希前缀，后接 JSON [base, ref, mode]，作为 loadDetails 的 hashes[0] */
 export const kBranchCompare = "*branch-compare*";
 
-export function branchCompareKey(base: string, ref: string): string {
-    return kBranchCompare + JSON.stringify([base, ref]);
+export function branchCompareKey(base: string, ref: string, mode: BranchCompareMode): string {
+    return kBranchCompare + JSON.stringify([base, ref, mode]);
 }
 
-export function parseBranchCompareKey(key: string): { base: string; ref: string } | undefined {
+export function parseBranchCompareKey(key: string): { base: string; ref: string; mode: BranchCompareMode } | undefined {
     if (!key.startsWith(kBranchCompare)) {
         return undefined;
     }
-    const [base, ref] = JSON.parse(key.slice(kBranchCompare.length)) as [string, string];
-    return { base, ref };
+    const [base, ref, mode] = JSON.parse(key.slice(kBranchCompare.length)) as [string, string, BranchCompareMode?];
+    return { base, ref, mode: mode ?? "ref" };
 }
