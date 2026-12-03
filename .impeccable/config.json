@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "media/merge.css"
+        ],
+        "createdAt": "2026-12-02T08:47:38.250Z",
+        "reason": "Claude judged: .cell.res left bar is a code-editor change-gutter marker (like VS Code dirty-diff / WebStorm merge markers) in a merge tool, not a card accent"
+      }
+    ]
+  }
+}

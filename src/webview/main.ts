@@ -285,7 +285,10 @@ function buildShell(): void {
     $("pin").addEventListener("click", () => post({ type: "setPinned", pinned: !pinned }));
     $("refresh").addEventListener("click", () => post({ type: "refresh" }));
     $("fetch").addEventListener("click", () => post({ type: "fetch" }));
-    $("goto-head").addEventListener("click", locateHead);
+    $("goto-head").addEventListener("click", () => {
+        revealHeadInTree();
+        locateHead();
+    });
 
     const onText = debounce(() => {
         filter.text = ($("f-text") as HTMLInputElement).value;
@@ -769,6 +772,45 @@ function renderBranches(): void {
 }
 
 /** 标签默认折叠（数量可能很多），其他分组默认展开 */
+/** 分支树定位到当前分支（游离时定位到 HEAD 项）：展开所在目录、滚动到可见处并闪烁高亮，不改变分支过滤 */
+function revealHeadInTree(): void {
+    if (!refs?.head) {
+        return;
+    }
+    const branch = refs.headBranch;
+    const search = $("branch-search") as HTMLInputElement;
+    if (branch) {
+        // 搜索词把当前分支筛掉了就清空搜索
+        if (search.value.trim() && !branch.toLowerCase().includes(search.value.trim().toLowerCase())) {
+            search.value = "";
+        }
+        // 展开「本地」及分支名每一级目录，key 与 buildTree 的 path 一致
+        const parts = branch.split("/");
+        let key = "local";
+        ui.collapsed[key] = false;
+        for (const part of parts.slice(0, -1)) {
+            key = `${key}/${part}`;
+            ui.collapsed[key] = false;
+        }
+        saveUi();
+    }
+    renderBranches();
+    const tree = $("branch-tree");
+    // 收藏区也可能有同一个分支，取最后一个（本地目录下 / 搜索结果中的那一项）
+    const items = branch
+        ? tree.querySelectorAll<HTMLElement>(`.t-item.branch[data-ref="${CSS.escape(branch)}"][data-remote="0"]`)
+        : tree.querySelectorAll<HTMLElement>(`.t-item.special[data-ref="HEAD"]`);
+    const el = items[items.length - 1];
+    if (!el) {
+        return;
+    }
+    el.scrollIntoView({ block: "nearest" });
+    el.classList.remove("located");
+    // 强制回流，连续点击时动画能重新播放
+    void el.offsetWidth;
+    el.classList.add("located");
+}
+
 function isCollapsed(key: string): boolean {
     return ui.collapsed[key] ?? key === "tags";
 }

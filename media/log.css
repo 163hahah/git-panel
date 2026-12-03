@@ -417,6 +417,31 @@ button:hover {
     padding-left: 8px;
 }
 
+/* 「定位到 HEAD」时分支树里对应项闪烁一下 */
+.t-item.located {
+    animation: t-located 1.6s ease-out;
+}
+
+@keyframes t-located {
+    0%,
+    40% {
+        background: color-mix(in srgb, var(--vscode-focusBorder) 45%, transparent);
+        box-shadow: inset 2px 0 0 var(--vscode-focusBorder);
+    }
+    100% {
+        background: transparent;
+        box-shadow: inset 2px 0 0 transparent;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .t-item.located {
+        animation: none;
+        outline: 1px solid var(--vscode-focusBorder);
+        outline-offset: -1px;
+    }
+}
+
 .t-item.folder .t-label {
     font-weight: 600;
 }
