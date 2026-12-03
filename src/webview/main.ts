@@ -15,6 +15,7 @@ import type {
     StashAction,
     WebviewMessage,
     WorkingAction,
+    WorkingFilesAction,
 } from "../shared/protocol.js";
 import {
     branchCompareKey,
@@ -109,6 +110,10 @@ const collapsedDirs = new Set<string>();
 let showAllFiles = false;
 /** 当前高亮（已打开 diff）的文件，`from|to|path` */
 let focusedFile: string | undefined;
+/** 「未提交的改动」里选中的文件路径（Ctrl / Shift 点击多选），右键菜单和「提交…」按它们操作 */
+const pickedFiles = new Set<string>();
+/** Shift 点击范围选择的起点 */
+let pickAnchor: string | undefined;
 
 /** 内嵌对比：已取到的差异。key 含两侧提交哈希，内容不会变，可以一直缓存 */
 const diffCache = new Map<string, FileDiff>();
@@ -657,7 +662,8 @@ function renderBranches(): void {
                   b.ahead ? `<span class="track" data-bact="viewAhead" title="${b.ahead} 个提交待推送，点击查看">↑${b.ahead}</span>` : "",
                   b.behind ? `<span class="track" data-bact="viewBehind" title="上游有 ${b.behind} 个新提交待拉取，点击查看">↓${b.behind}</span>` : "",
               ].join("");
-        // 悬停时出现的快捷按钮：当前分支 Pull / Push，其他分支 Checkout / 比较文件；其余操作走右键菜单
+        // 悬停时出现的快捷按钮：当前分支 Pull / Push，其他分支 Checkout / 比较文件；其余操作走右键菜单。
+        // 按钮和星标放在 ↑↓ 数字左边，数字固定在行尾，悬停时不会被挤开（避免瞄准数字却点到 Pull / Push）
         const acts: [string, string, string][] = b.current
             ? [
                   ["pull", "Pull：拉取并合并上游", kTreeIcons.pull],
@@ -671,7 +677,7 @@ function renderBranches(): void {
         const icon = b.current
             ? `<span class="b-icon current" title="当前分支">${kTreeIcons.current}</span>`
             : `<span class="b-icon">${b.remote ? kTreeIcons.remote : kTreeIcons.branch}</span>`;
-        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${track}${quick}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span></div>`;
+        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${quick}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span>${track}</div>`;
     };
     const folder = (key: string, label: string, depth: number, count?: number) => {
         const collapsed = isCollapsed(key);
@@ -944,6 +950,7 @@ function tagMenu(name: string): MenuItem[] {
 function workingMenu(): MenuItem[] {
     const act = (action: WorkingAction) => () => post({ type: "workingAction", action });
     return [
+        { label: "提交…", run: () => post({ type: "workingFilesAction", action: "commit", paths: [] }) },
         { label: "Stash 改动…", run: act("stash") },
         { label: "打开源代码管理", run: act("openScm") },
         "-",
@@ -1397,6 +1404,11 @@ function requestDetails(): void {
     collapsedDirs.clear();
     showAllFiles = false;
     focusedFile = undefined;
+    // 未提交的改动刷新时保留多选（收到新列表后再去掉已不存在的文件）
+    if (selected[0] !== kUncommitted) {
+        pickedFiles.clear();
+        pickAnchor = undefined;
+    }
     pendingEditorDiff = undefined;
     diffError = undefined;
     renderDetails();
@@ -1944,7 +1956,7 @@ function renderDetails(): void {
         const letter = f.untracked ? "?" : f.status;
         const statusTitle = f.untracked ? "未跟踪的新文件" : f.status === "U" ? "冲突，单击打开解决" : kStatusText[f.status] ?? f.status;
         return (
-            `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
+            `<div class="f-item file s-${f.status}${f.untracked ? " untracked" : ""}${related(f) ? " related" : ""}${fileKey(d, f) === focusedFile ? " focused" : ""}${d.to === kWorkingTree && pickedFiles.has(f.path) ? " picked" : ""}" data-f="${idx}" style="padding-left:${paddingLeft}px" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
             `<span class="f-status" title="${statusTitle}">${letter}</span><span class="f-name">${esc(name)}</span>` +
             (dir ? `<span class="dim f-dir">${esc(dir)}</span>` : "") +
             (f.oldPath ? `<span class="dim f-old">← ${esc(f.oldPath)}</span>` : "") +
@@ -2059,7 +2071,7 @@ function renderDetails(): void {
     if (d.to === kWorkingTree) {
         info = `
 <div class="commit-info">
-  <div class="dim">单击文件查看与 HEAD 的差异${unresolved.length ? "；冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键这一行可 Stash 或丢弃改动。</div>
+  <div class="dim">单击文件查看与 HEAD 的差异，Ctrl / Shift 点击可多选；右键文件或目录可提交、回滚、Stash、加入 .gitignore${unresolved.length ? "。冲突文件单击打开三栏合并（左右两栏分别是两边的版本，中间是结果），改好后点合并编辑器右下角的「完成合并」，也可以悬停或右键整个文件用某一边" : ""}。右键提交列表里的这一行可 Stash 或丢弃全部改动。</div>
 </div>`;
     } else if (stash) {
         const { text, branch } = stashText(stash);
@@ -2119,12 +2131,107 @@ function renderDetails(): void {
     }
 
     el.innerHTML = `
-<div class="files-header"><span class="files-title">${filesHeader}</span><span class="files-mode" title="改动文件的显示方式">` +
+<div class="files-header"><span class="files-title">${filesHeader}</span>` +
+        (d.to === kWorkingTree ? `<button class="text-btn files-commit" data-commit-files></button>` : "") +
+        `<span class="files-mode" title="改动文件的显示方式">` +
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
         `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>
 <div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
 ${info}`;
+    updateCommitButton();
     el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
+}
+
+/** 「提交…」按钮：多选了文件时暂存这些文件再打开源代码管理，否则只打开源代码管理 */
+function updateCommitButton(): void {
+    const btn = $("details").querySelector<HTMLElement>("[data-commit-files]");
+    if (!btn) {
+        return;
+    }
+    const n = pickedFiles.size;
+    btn.textContent = n > 1 ? `提交选中的 ${n} 个文件…` : "提交…";
+    btn.title =
+        n > 1
+            ? "暂存选中的文件，然后在源代码管理里填写提交信息"
+            : "打开源代码管理填写提交信息；Ctrl / Shift 点击多选文件后，可只暂存并提交这些文件";
+}
+
+/** 按 pickedFiles 更新文件行的选中样式（不重绘整个列表） */
+function syncPickedDom(): void {
+    const d = details;
+    $("details")
+        .querySelectorAll<HTMLElement>(".f-item.file[data-f]")
+        .forEach((n) => {
+            const f = d?.files[Number(n.dataset.f)];
+            n.classList.toggle("picked", !!f && pickedFiles.has(f.path));
+        });
+    updateCommitButton();
+}
+
+/** 可以多选和批量操作的文件：未解决的冲突文件有自己的处理方式，不参与 */
+function pickable(f: ChangedFile): boolean {
+    return !(f.conflict && !f.conflict.resolved);
+}
+
+/**
+ * 处理「未提交的改动」里文件的 Ctrl / Shift 点击多选；普通点击时把选中项重置为这一个文件。
+ * 返回 true 表示已作为多选处理，不再打开差异。
+ */
+function pickOnClick(e: MouseEvent, file: ChangedFile): boolean {
+    if (!pickable(file)) {
+        return false;
+    }
+    if (e.ctrlKey || e.metaKey) {
+        if (pickedFiles.has(file.path)) {
+            pickedFiles.delete(file.path);
+        } else {
+            pickedFiles.add(file.path);
+        }
+        pickAnchor = file.path;
+        syncPickedDom();
+        return true;
+    }
+    if (e.shiftKey && pickAnchor && details) {
+        // 按界面上的显示顺序（树形 / 平铺）选中起点到当前之间的文件
+        const order = [...$("details").querySelectorAll<HTMLElement>(".f-item.file[data-f]")]
+            .map((n) => details!.files[Number(n.dataset.f)])
+            .filter((f) => f && pickable(f));
+        const a = order.findIndex((f) => f.path === pickAnchor);
+        const b = order.findIndex((f) => f.path === file.path);
+        if (a >= 0 && b >= 0) {
+            pickedFiles.clear();
+            for (const f of order.slice(Math.min(a, b), Math.max(a, b) + 1)) {
+                pickedFiles.add(f.path);
+            }
+            syncPickedDom();
+            return true;
+        }
+    }
+    pickedFiles.clear();
+    pickedFiles.add(file.path);
+    pickAnchor = file.path;
+    syncPickedDom();
+    return false;
+}
+
+function postFilesAction(action: WorkingFilesAction, files: ChangedFile[], dirs?: string[]): void {
+    post({ type: "workingFilesAction", action, paths: files.map((f) => f.path), dirs });
+}
+
+/** 针对未提交改动里一组文件的菜单项（文件右键、目录右键共用） */
+function workingFilesMenu(files: ChangedFile[], what: string, dirs?: string[]): MenuItem[] {
+    const untracked = files.filter((f) => f.untracked).length;
+    return [
+        { label: `提交${what}…`, run: () => postFilesAction("commit", files) },
+        { label: `Stash ${what}…`, run: () => postFilesAction("stash", files) },
+        {
+            label: untracked && untracked < files.length ? `加入 .gitignore（其中 ${untracked} 个未跟踪文件）` : "加入 .gitignore",
+            run: () => postFilesAction("ignore", files, dirs),
+            disabled: !untracked,
+        },
+        "-",
+        { label: `回滚${what}…`, run: () => postFilesAction("rollback", files), danger: true },
+    ];
 }
 
 function fileFromEvent(e: MouseEvent): ChangedFile | undefined {
@@ -2233,6 +2340,13 @@ function onDetailsClick(e: MouseEvent): void {
         }
         return;
     }
+    if (target.closest("[data-commit-files]")) {
+        if (e.type === "click" && details) {
+            const d = details;
+            post({ type: "workingFilesAction", action: "commit", paths: pickedFiles.size > 1 ? d.files.filter((f) => pickedFiles.has(f.path)).map((f) => f.path) : [] });
+        }
+        return;
+    }
     const dir = target.closest<HTMLElement>("[data-dir]");
     if (dir && e.type === "click") {
         const p = dir.dataset.dir!;
@@ -2267,6 +2381,9 @@ function onDetailsClick(e: MouseEvent): void {
         return;
     }
     if (file && details && e.type === "click") {
+        if (details.to === kWorkingTree && pickOnClick(e, file)) {
+            return;
+        }
         $("details").querySelectorAll(".f-item.focused").forEach((n) => n.classList.remove("focused"));
         target.closest(".f-item")?.classList.add("focused");
         focusedFile = fileKey(details, file);
@@ -2279,12 +2396,36 @@ function onDetailsClick(e: MouseEvent): void {
 }
 
 function onDetailsContext(e: MouseEvent): void {
+    // 未提交的改动：右键目录，对目录下的全部改动文件操作
+    const dirEl = (e.target as HTMLElement).closest<HTMLElement>("[data-dir]");
+    if (dirEl && details?.to === kWorkingTree) {
+        e.preventDefault();
+        const dir = dirEl.dataset.dir!;
+        // 目录树只由冲突分组以外的文件构成
+        const files = details.files.filter((f) => !f.conflict && f.path.startsWith(dir + "/"));
+        if (files.length) {
+            showMenu(e.clientX, e.clientY, [...workingFilesMenu(files, `此目录下的 ${files.length} 个文件`, [dir]), "-", { label: "复制相对路径", run: () => copy(dir) }]);
+        }
+        return;
+    }
     const file = fileFromEvent(e);
     if (!file || !details) {
         return;
     }
     e.preventDefault();
     const d = details;
+    // 未提交的改动：右键已选中的文件时对全部选中项操作，否则改为只选中这一个
+    let working: MenuItem[] = [];
+    if (d.to === kWorkingTree && pickable(file)) {
+        if (!pickedFiles.has(file.path)) {
+            pickedFiles.clear();
+            pickedFiles.add(file.path);
+            pickAnchor = file.path;
+            syncPickedDom();
+        }
+        const files = d.files.filter((f) => pickedFiles.has(f.path) && pickable(f));
+        working = [...workingFilesMenu(files, files.length > 1 ? `选中的 ${files.length} 个文件` : "此文件"), "-"];
+    }
     if (file.conflict && !file.conflict.resolved) {
         const sides = kConflictSides[refs?.operation?.kind ?? "merge"];
         const mergeable = file.conflict.kind === "bothModified" || file.conflict.kind === "bothAdded";
@@ -2300,6 +2441,7 @@ function onDetailsContext(e: MouseEvent): void {
         return;
     }
     showMenu(e.clientX, e.clientY, [
+        ...working,
         { label: "显示差异", run: () => post({ type: "openDiff", from: d.from, to: d.to, file }) },
         { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: workingPathOf(file, d) }), disabled: file.status === "D" },
         {
@@ -2407,6 +2549,14 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
         case "details":
             if (m.root === current && m.payload.hashes.join() === selected.join()) {
                 details = m.payload;
+                if (details.to === kWorkingTree) {
+                    const exists = new Set(details.files.map((f) => f.path));
+                    for (const p of [...pickedFiles]) {
+                        if (!exists.has(p)) {
+                            pickedFiles.delete(p);
+                        }
+                    }
+                }
                 renderDetails();
                 if (pendingEditorDiff && selected.length === 1 && selected[0] === pendingEditorDiff) {
                     pendingEditorDiff = undefined;

@@ -2,6 +2,7 @@ import * as path from "path";
 import * as vscode from "vscode";
 import type {
     BranchAction,
+    ChangedFile,
     CommitAction,
     ConflictKind,
     ConflictSide,
@@ -12,6 +13,7 @@ import type {
     StashAction,
     TagAction,
     WorkingAction,
+    WorkingFilesAction,
 } from "../shared/protocol";
 import { conflictKindText, kConflictSides } from "../shared/protocol";
 import { GitError, type Git } from "./git";
@@ -166,10 +168,10 @@ export class Actions {
         root: string,
         title: string,
         args: string[],
-        { refresh = true, env, quiet = false }: { refresh?: boolean; env?: Record<string, string>; quiet?: boolean } = {}
+        { refresh = true, env, quiet = false, input }: { refresh?: boolean; env?: Record<string, string>; quiet?: boolean; input?: string } = {}
     ): Promise<boolean> {
         try {
-            await this.exec(root, title, args, env);
+            await this.exec(root, title, args, env, input);
             return true;
         } catch (e) {
             if (!quiet) {
@@ -183,13 +185,13 @@ export class Actions {
         }
     }
 
-    private exec(root: string, title: string, args: string[], env?: Record<string, string>): Thenable<string> {
+    private exec(root: string, title: string, args: string[], env?: Record<string, string>, input?: string): Thenable<string> {
         return vscode.window.withProgress(
             {
                 location: vscode.ProgressLocation.Notification,
                 title: `Git: ${title}`,
             },
-            () => this.git.exec(root, args, { env })
+            () => this.git.exec(root, args, { env, input })
         );
     }
 
@@ -1312,6 +1314,225 @@ export class Actions {
             )
         ) {
             await this.run(root, "删除未跟踪文件", ["clean", "-fd"]);
+        }
+    }
+
+    /**
+     * 对「未提交的改动」里选中的部分文件操作。webview 传来的只是路径，状态一律按当前工作区重新读取，
+     * 避免列表过时导致误判（如文件已被别处暂存或删除）。未解决的冲突文件不参与，冲突有自己的菜单。
+     */
+    async workingFilesAction(action: WorkingFilesAction, paths: string[], dirs: string[]): Promise<void> {
+        const root = this.requireRoot();
+        if (!root) {
+            return;
+        }
+        if (action === "commit" && !paths.length) {
+            await vscode.commands.executeCommand("workbench.view.scm");
+            return;
+        }
+        const wanted = new Set(paths);
+        const files = (await this.git.getWorkingChanges(root)).filter((f) => wanted.has(f.path) && !(f.conflict && !f.conflict.resolved));
+        if (!files.length) {
+            void vscode.window.showInformationMessage("选中的文件已没有可操作的改动（冲突文件请先解决）。");
+            this.host.refresh();
+            return;
+        }
+        switch (action) {
+            case "rollback":
+                await this.rollbackFiles(root, files);
+                return;
+            case "stash":
+                await this.stashFiles(root, files);
+                return;
+            case "ignore":
+                await this.ignoreFiles(root, files, dirs);
+                return;
+            case "commit":
+                await this.stageForCommit(root, files);
+                return;
+        }
+    }
+
+    /** 文件涉及的全部路径：重命名 / 复制还要带上原路径 */
+    private static pathsOf(files: ChangedFile[]): string[] {
+        return [...new Set(files.flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])))];
+    }
+
+    /** 确认框里列出的文件，最多 15 个 */
+    private static listText(paths: string[]): string {
+        return paths.slice(0, 15).join("\n") + (paths.length > 15 ? `\n… 等 ${paths.length} 个` : "");
+    }
+
+    /**
+     * 回滚到 HEAD：HEAD 里有的路径用 git restore 还原（含暂存区）；HEAD 里没有的新文件先取消暂存，再移到回收站，
+     * 不用 restore 直接删，误操作还能从回收站找回。
+     */
+    private async rollbackFiles(root: string, files: ChangedFile[]): Promise<void> {
+        const all = Actions.pathsOf(files);
+        // 逐个查 HEAD 里是否有这个路径，比按状态字母推断可靠（冲突解决后、重命名等情况）
+        const check = await this.git.exec(root, ["cat-file", "--batch-check=%(objecttype)"], {
+            input: all.map((p) => `HEAD:${p}\n`).join(""),
+        });
+        const types = check.split("\n");
+        const inHead = all.filter((_, i) => types[i] && !types[i].endsWith("missing"));
+        const newFiles = all.filter((p) => !inHead.includes(p));
+        const tracked = new Set(files.filter((f) => !f.untracked).flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])));
+        const detail = [
+            inHead.length ? `还原为 HEAD 版本（${inHead.length}）：\n${Actions.listText(inHead)}` : "",
+            newFiles.length ? `新文件移到回收站（${newFiles.length}）：\n${Actions.listText(newFiles)}` : "",
+            inHead.length ? "已修改的内容还原后无法撤销。" : "",
+        ]
+            .filter(Boolean)
+            .join("\n\n");
+        if (!(await this.confirm(`回滚 ${files.length} 个文件的改动？`, "回滚", detail))) {
+            return;
+        }
+        const pathspec = (ps: string[]) => ps.join("\0");
+        const fromFile = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        try {
+            if (inHead.length) {
+                await this.exec(
+                    root,
+                    "回滚文件",
+                    ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", ...fromFile],
+                    undefined,
+                    pathspec(inHead)
+                );
+            }
+            const stagedNew = newFiles.filter((p) => tracked.has(p));
+            if (stagedNew.length) {
+                await this.exec(root, "取消暂存新文件", ["--literal-pathspecs", "restore", "--staged", ...fromFile], undefined, pathspec(stagedNew));
+            }
+        } catch (e) {
+            await this.showFailure(root, "回滚文件", e);
+            this.host.refresh();
+            return;
+        }
+        await this.deleteFiles(root, newFiles);
+        this.host.refresh();
+    }
+
+    /** 把仓库内的文件移到回收站；回收站不可用时询问是否直接删除 */
+    private async deleteFiles(root: string, paths: string[]): Promise<void> {
+        const base = path.resolve(root);
+        const uris = paths
+            .map((p) => path.resolve(base, p))
+            // 只删仓库目录内的文件
+            .filter((abs) => abs.startsWith(base + path.sep))
+            .map((abs) => vscode.Uri.file(abs));
+        const failed: vscode.Uri[] = [];
+        for (const uri of uris) {
+            try {
+                await vscode.workspace.fs.delete(uri, { useTrash: true });
+            } catch (e) {
+                if (!(e instanceof vscode.FileSystemError && e.code === "FileNotFound")) {
+                    failed.push(uri);
+                }
+            }
+        }
+        if (!failed.length) {
+            return;
+        }
+        const names = failed.map((u) => path.relative(base, u.fsPath).replace(/\\/g, "/"));
+        if (await this.confirm(`${failed.length} 个新文件无法移到回收站，直接删除？`, "直接删除", `${Actions.listText(names)}\n\n直接删除后无法恢复。`)) {
+            for (const uri of failed) {
+                try {
+                    await vscode.workspace.fs.delete(uri, { useTrash: false });
+                } catch (e) {
+                    void vscode.window.showErrorMessage(`删除 ${path.relative(base, uri.fsPath)} 失败：${String(e)}`);
+                }
+            }
+        }
+    }
+
+    /** 只 Stash 选中的文件（git stash push -- <paths>），选中了未跟踪文件时带上 --include-untracked */
+    private async stashFiles(root: string, files: ChangedFile[]): Promise<void> {
+        const message = await vscode.window.showInputBox({
+            prompt: `Stash ${files.length} 个文件的改动，说明（可选）`,
+            placeHolder: "留空则使用默认说明「WIP on 分支: 提交」",
+        });
+        if (message === undefined) {
+            return;
+        }
+        const args = ["--literal-pathspecs", "stash", "push"];
+        if (files.some((f) => f.untracked)) {
+            args.push("--include-untracked");
+        }
+        if (message.trim()) {
+            args.push("-m", message.trim());
+        }
+        args.push("--pathspec-from-file=-", "--pathspec-file-nul");
+        await this.run(root, `Stash ${files.length} 个文件`, args, { input: Actions.pathsOf(files).join("\0") });
+    }
+
+    /**
+     * 未跟踪文件加入仓库根目录的 .gitignore。dirs 里的目录下没有已跟踪文件时整个目录写一条 /dir/，
+     * 否则逐个文件写。已跟踪的文件加进 .gitignore 也不会停止跟踪，直接跳过并说明。
+     */
+    private async ignoreFiles(root: string, files: ChangedFile[], dirs: string[]): Promise<void> {
+        const untracked = files.filter((f) => f.untracked).map((f) => f.path);
+        const skipped = files.length - untracked.length;
+        if (!untracked.length) {
+            void vscode.window.showInformationMessage("选中的都是已跟踪的文件，加入 .gitignore 不会停止跟踪，未做改动。");
+            return;
+        }
+        const wholeDirs: string[] = [];
+        for (const dir of dirs) {
+            const tracked = await this.git.exec(root, ["--literal-pathspecs", "ls-files", "-z", "--", dir]);
+            if (!tracked && untracked.some((p) => p.startsWith(dir + "/"))) {
+                wholeDirs.push(dir);
+            }
+        }
+        const single = untracked.filter((p) => !wholeDirs.some((d) => p.startsWith(d + "/")));
+        // 前导 / 锚定到仓库根目录；转义通配符和行尾空格，让路径按字面匹配
+        const entry = (p: string, dir: boolean) => "/" + p.replace(/[\\*?[\]]/g, "\\$&").replace(/ +$/, (s) => s.replace(/ /g, "\\ ")) + (dir ? "/" : "");
+        const entries = [...wholeDirs.map((d) => entry(d, true)), ...single.map((p) => entry(p, false))];
+        const uri = vscode.Uri.file(path.join(root, ".gitignore"));
+        let text = "";
+        try {
+            text = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
+        } catch {
+            // 还没有 .gitignore，新建
+        }
+        const existing = new Set(text.split(/\r?\n/).map((l) => l.trim()));
+        const added = entries.filter((e) => !existing.has(e));
+        if (added.length) {
+            const eol = text.includes("\r\n") ? "\r\n" : "\n";
+            const prefix = text && !text.endsWith("\n") ? eol : "";
+            try {
+                await vscode.workspace.fs.writeFile(uri, Buffer.from(text + prefix + added.join(eol) + eol, "utf8"));
+            } catch (e) {
+                void vscode.window.showErrorMessage(`写入 .gitignore 失败：${String(e)}`);
+                return;
+            }
+        }
+        this.host.refresh();
+        void vscode.window.showInformationMessage(
+            `已加入 .gitignore：${added.length ? added.join("、") : "（这些条目已存在）"}` + (skipped ? `；跳过 ${skipped} 个已跟踪的文件` : "")
+        );
+    }
+
+    /**
+     * 「提交…」：暂存选中的文件，然后打开源代码管理，在那里填写提交信息提交。
+     * 不动暂存区里的其他文件；若还有别的已暂存文件，提示提交时会一起提交。
+     */
+    private async stageForCommit(root: string, files: ChangedFile[]): Promise<void> {
+        const paths = Actions.pathsOf(files);
+        const ok = await this.run(root, `暂存 ${files.length} 个文件`, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+            input: paths.join("\0"),
+        });
+        if (!ok) {
+            return;
+        }
+        await vscode.commands.executeCommand("workbench.view.scm");
+        const mine = new Set(paths);
+        const others = (await this.git.exec(root, ["diff", "--cached", "--name-only", "-z"]).catch(() => ""))
+            .split("\0")
+            .filter((p) => p && !mine.has(p));
+        if (others.length) {
+            void vscode.window.showWarningMessage(
+                `已暂存选中的 ${files.length} 个文件。暂存区里还有 ${others.length} 个其他文件（如 ${others.slice(0, 3).join("、")}），提交时会一起提交，不需要的话在源代码管理里取消暂存。`
+            );
         }
     }
 

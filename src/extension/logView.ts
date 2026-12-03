@@ -329,6 +329,9 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 case "workingAction":
                     await this.getActions().workingAction(m.action);
                     return;
+                case "workingFilesAction":
+                    await this.getActions().workingFilesAction(m.action, m.paths, m.dirs ?? []);
+                    return;
                 case "openConflict":
                     await this.getActions().openConflict(m.path);
                     return;

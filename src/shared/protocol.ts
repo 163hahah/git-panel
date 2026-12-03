@@ -269,6 +269,13 @@ export type OperationAction = "continue" | "skip" | "abort";
 /** 针对未提交改动的操作 */
 export type WorkingAction = "stash" | "discardAll" | "cleanUntracked" | "openScm";
 
+/**
+ * 针对「未提交的改动」里部分文件的操作：
+ * rollback 回滚到 HEAD；stash 只 Stash 这些文件；ignore 加入 .gitignore（仅未跟踪文件）；
+ * commit 暂存这些文件后打开源代码管理填写提交信息。
+ */
+export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "commit";
+
 /** webview → 扩展 */
 export type WebviewMessage =
     | { type: "ready" }
@@ -304,6 +311,8 @@ export type WebviewMessage =
     | { type: "tagAction"; action: TagAction; name: string }
     | { type: "operationAction"; action: OperationAction }
     | { type: "workingAction"; action: WorkingAction }
+    /** paths 为相对仓库根目录的路径；ignore 时 dirs 为整个加入 .gitignore 的目录 */
+    | { type: "workingFilesAction"; action: WorkingFilesAction; paths: string[]; dirs?: string[] }
     /** 打开冲突文件的三栏合并（不能三栏合并的冲突改为选择用哪一边） */
     | { type: "openConflict"; path: string }
     /** 整个文件用某一边的版本并标记已解决 */

@@ -80,6 +80,8 @@ export interface ExecOptions {
     allowExitCodes?: number[];
     /** 追加的环境变量 */
     env?: Record<string, string>;
+    /** 写入 git 标准输入的内容（如 --pathspec-from-file=- 的路径列表） */
+    input?: string;
 }
 
 export class Git {
@@ -126,6 +128,9 @@ export class Git {
             const err: Buffer[] = [];
             child.stdout.on("data", (d: Buffer) => out.push(d));
             child.stderr.on("data", (d: Buffer) => err.push(d));
+            if (options.input !== undefined) {
+                child.stdin.end(options.input);
+            }
             child.on("error", (e) =>
                 reject(new GitError(e.message, args, "", null))
             );

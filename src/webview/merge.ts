@@ -4,7 +4,7 @@ import { inlinePair, textHtml } from "./diffView.js";
 
 /**
  * 合并窗口（仿 WebStorm 的 Merge Revisions）：左「你的改动」/ 中「结果」/ 右「传入的改动」三栏按改动块对齐。
- * 每个改动块在栏与栏之间有 » / « 接受、✕ 忽略；冲突块接受一边后另一边变成「追加」。
+ * 每个改动块在栏与栏之间有 » / « 接受、✕ 忽略（SVG 图标）；冲突块接受一边后另一边变成「追加」。
  * 不冲突的改动打开时自动应用，只剩冲突等处理。结果栏里的改动块可以双击直接编辑。
  */
 
@@ -53,6 +53,8 @@ let undoStack: string[] = [];
 let redoStack: string[] = [];
 /** 正在编辑的改动块 */
 let editing: number | undefined;
+/** 编辑结果时一级缩进的写法（Tab 或若干空格），打开文件时按文件内容识别 */
+let indentUnit = "    ";
 /** 上 / 下一处定位到的改动块 */
 let focused = -1;
 let busy = false;
@@ -285,9 +287,152 @@ function startEdit(i: number): void {
     render();
     const ta = document.querySelector<HTMLTextAreaElement>("textarea.edit");
     if (ta) {
+        autoGrow(ta);
         ta.focus();
         ta.setSelectionRange(ta.value.length, ta.value.length);
     }
+}
+
+/**
+ * 文件的缩进单位：Tab 缩进的行多就用 Tab；否则取相邻行缩进增量里最常见的 2 / 4 / 8 个空格，默认 4 个空格。
+ * 三个版本一起统计。
+ */
+function detectIndent(d: MergeInit): string {
+    let tabs = 0;
+    let spaced = 0;
+    const steps = new Map<number, number>();
+    for (const lines of [d.base, d.mine, d.theirs]) {
+        let prev = 0;
+        for (const l of lines) {
+            if (!l.trim()) {
+                continue;
+            }
+            if (l[0] === "\t") {
+                tabs++;
+                continue;
+            }
+            const n = l.length - l.trimStart().length;
+            if (n > 0) {
+                spaced++;
+            }
+            const step = n - prev;
+            if (step === 2 || step === 4 || step === 8) {
+                steps.set(step, (steps.get(step) ?? 0) + 1);
+            }
+            prev = n;
+        }
+    }
+    if (tabs > spaced) {
+        return "\t";
+    }
+    let best = 4;
+    let bestCount = 0;
+    for (const [step, count] of steps) {
+        if (count > bestCount) {
+            best = step;
+            bestCount = count;
+        }
+    }
+    return " ".repeat(best);
+}
+
+/** 编辑框高度跟着内容走，不在框里纵向滚动（加上横向滚动条占的高度） */
+function autoGrow(ta: HTMLTextAreaElement): void {
+    ta.style.height = "auto";
+    ta.style.height = `${ta.scrollHeight + (ta.offsetHeight - ta.clientHeight)}px`;
+}
+
+/**
+ * 用 insertText 改文本：浏览器会把它记进编辑框自己的撤销栈，Ctrl+Z 能撤销
+ * （execCommand 已标记废弃，但 VS Code 的 webview（Chromium）里可用，也是保留原生撤销的唯一办法）
+ */
+function insertText(ta: HTMLTextAreaElement, text: string): void {
+    if (!document.execCommand("insertText", false, text)) {
+        ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, "end");
+        ta.dispatchEvent(new Event("input"));
+    }
+}
+
+/** 编辑框里的按键：回车自动缩进、Tab / Shift+Tab 缩进、退格按缩进宽度删除。处理了返回 true */
+function handleEditorKey(ta: HTMLTextAreaElement, e: KeyboardEvent): boolean {
+    // 输入法组字中（如中文输入按回车上屏）不拦截
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) {
+        return false;
+    }
+    const v = ta.value;
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const lineStart = v.lastIndexOf("\n", start - 1) + 1;
+    const unit = indentUnit;
+
+    if (e.key === "Enter" && !e.shiftKey) {
+        const before = v.slice(lineStart, start);
+        const indent = /^[ \t]*/.exec(before)![0];
+        const opener = /[{([:]\s*$/.test(before);
+        const closer = /^\s*[}\])]/.test(v.slice(end, v.indexOf("\n", end) === -1 ? v.length : v.indexOf("\n", end)));
+        if (opener && closer) {
+            // 光标在一对括号中间：括号拆成三行，光标落在中间那行
+            insertText(ta, `\n${indent}${unit}\n${indent}`);
+            const caret = start + 1 + indent.length + unit.length;
+            ta.setSelectionRange(caret, caret);
+        } else {
+            insertText(ta, `\n${indent}${opener ? unit : ""}`);
+        }
+        return true;
+    }
+
+    if (e.key === "Tab") {
+        const multiLine = v.slice(start, end).includes("\n");
+        if (!multiLine && !e.shiftKey) {
+            insertText(ta, unit);
+            return true;
+        }
+        // 多行整块缩进 / 取消缩进；单行 Shift+Tab 取消当前行缩进
+        const blockEnd = (() => {
+            // 选区正好停在下一行行首时，不算那一行
+            const last = end > start && v[end - 1] === "\n" ? end - 1 : end;
+            const nl = v.indexOf("\n", last);
+            return nl === -1 ? v.length : nl;
+        })();
+        const lines = v.slice(lineStart, blockEnd).split("\n");
+        const outdent = (l: string) => {
+            if (l.startsWith("\t")) {
+                return l.slice(1);
+            }
+            const n = Math.min(l.length - l.trimStart().length, unit === "\t" ? 4 : unit.length);
+            return l.slice(n);
+        };
+        const changed = lines.map((l) => (e.shiftKey ? outdent(l) : l.trim() ? unit + l : l));
+        const text = changed.join("\n");
+        if (text === lines.join("\n")) {
+            return true;
+        }
+        ta.setSelectionRange(lineStart, blockEnd);
+        insertText(ta, text);
+        if (multiLine) {
+            ta.setSelectionRange(lineStart, lineStart + text.length);
+        } else {
+            // 单行：光标跟着行首的位移走
+            const caret = Math.max(lineStart, start - (lines[0].length - changed[0].length));
+            ta.setSelectionRange(caret, caret);
+        }
+        return true;
+    }
+
+    if (e.key === "Backspace" && start === end && start > lineStart && unit !== "\t") {
+        const before = v.slice(lineStart, start);
+        if (/^ +$/.test(before)) {
+            // 光标前全是空格：删回上一个缩进位
+            const n = before.length % unit.length || unit.length;
+            ta.setSelectionRange(start - n, start);
+            if (!document.execCommand("delete")) {
+                ta.setRangeText("", start - n, start, "end");
+                ta.dispatchEvent(new Event("input"));
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 function commitEdit(): void {
@@ -353,7 +498,23 @@ function equalRows(out: string[], b0: number, m0: number, t0: number, r0: number
     rows(0, len);
 }
 
-/** 一个改动块：左栏、左间隔（» ✕）、结果、右间隔（« ✕）、右栏。返回结果栏的行数 */
+/** 栏间按钮图标：16×16 线条 SVG，颜色跟随 currentColor */
+const kSvg = (body: string) =>
+    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const kIgnoreIcon = kSvg(`<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>`);
+
+/** 接受按钮：左边指向右（»）、右边指向左（«）；追加时单箭头 + 加号 */
+function gutterIcon(side: ConflictSide, append: boolean): string {
+    const right = side === "mine";
+    if (append) {
+        return right
+            ? kSvg(`<path d="M2 5.5h4M4 3.5v4M8.5 4l4 4-4 4"/>`)
+            : kSvg(`<path d="M10 5.5h4M12 3.5v4M7.5 4l-4 4 4 4"/>`);
+    }
+    return right ? kSvg(`<path d="M3 4l4 4-4 4M8.5 4l4 4-4 4"/>`) : kSvg(`<path d="M13 4l-4 4 4 4M7.5 4l-4 4 4 4"/>`);
+}
+
+/** 一个改动块：左栏、左间隔（✕ »）、结果、右间隔（« ✕）、右栏。返回结果栏的行数 */
 function chunkRow(out: string[], i: number, r0: number): number {
     const d = data!;
     const c = d.chunks[i];
@@ -390,15 +551,15 @@ function chunkRow(out: string[], i: number, r0: number): number {
         let h = "";
         if (state === "pending") {
             const append = c.kind === "conflict" && st.order.length > 0 && !st.manual;
-            const arrow = side === "mine" ? (append ? "»+" : "»") : append ? "+«" : "«";
             const title = append
                 ? `把${where}的这段追加到结果里（接在已选内容后面）`
                 : c.kind === "conflict"
                   ? `用${where}的这段作为结果`
                   : `应用${where}的这处改动`;
-            h =
-                `<button class="ga apply" data-act="apply" data-side="${side}" data-chunk="${i}" title="${title}">${arrow}</button>` +
-                `<button class="ga ignore" data-act="ignore" data-side="${side}" data-chunk="${i}" title="忽略${where}的这处改动">✕</button>`;
+            const apply = `<button class="ga apply${append ? " append" : ""}" data-act="apply" data-side="${side}" data-chunk="${i}" title="${title}">${gutterIcon(side, append)}</button>`;
+            const ignore = `<button class="ga ignore" data-act="ignore" data-side="${side}" data-chunk="${i}" title="忽略${where}的这处改动">${kIgnoreIcon}</button>`;
+            // 接受按钮紧挨结果栏：左缝隙「✕ »」，右缝隙「« ✕」
+            h = side === "mine" ? ignore + apply : apply + ignore;
         } else if (state === "applied") {
             h = `<span class="gs" title="已应用${where}的改动">✓</span>`;
         } else if (state === "ignored") {
@@ -413,7 +574,7 @@ function chunkRow(out: string[], i: number, r0: number): number {
     if (editing === i) {
         body =
             `<textarea class="edit" data-chunk="${i}" spellcheck="false" rows="${Math.max(res.length, 1) + 1}">${esc(res.map((l) => l.s).join("\n"))}</textarea>` +
-            `<div class="edit-hint">Ctrl+Enter 确认 · Esc 取消</div>`;
+            `<div class="edit-hint">Ctrl+Enter 确认 · Esc 取消 · Tab / Shift+Tab 缩进 · 缩进：${indentUnit === "\t" ? "Tab" : `${indentUnit.length} 个空格`}</div>`;
     } else {
         res.forEach((l, k) => {
             const tokens = l.from === "manual" ? undefined : d.hl?.[l.from][l.at];
@@ -632,6 +793,7 @@ function init(d: MergeInit): void {
     sx.fill(0);
     const maxOf = (lines: string[]) => lines.reduce((w, l) => Math.max(w, visualWidth(l)), 0);
     maxCols = { base: maxOf(d.base), mine: maxOf(d.mine), theirs: maxOf(d.theirs) };
+    indentUnit = detectIndent(d);
     applyHighlightStyles(d.hlStyles);
     renderShell();
     setBusy(false);
@@ -732,6 +894,12 @@ app.addEventListener("change", (e) => {
     }
 });
 
+app.addEventListener("input", (e) => {
+    if ((e.target as HTMLElement).matches?.("textarea.edit")) {
+        autoGrow(e.target as HTMLTextAreaElement);
+    }
+});
+
 // 编辑框失去焦点即确认（点「应用」等按钮时先把编辑内容收进结果）
 app.addEventListener("focusout", (e) => {
     if ((e.target as HTMLElement).matches?.("textarea.edit")) {
@@ -748,6 +916,8 @@ document.addEventListener("keydown", (e) => {
         } else if (e.key === "Escape") {
             e.preventDefault();
             cancelEdit();
+        } else if (handleEditorKey(e.target as HTMLTextAreaElement, e)) {
+            e.preventDefault();
         }
         return;
     }
