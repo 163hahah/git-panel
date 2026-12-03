@@ -313,6 +313,24 @@ export class Highlighter {
         diff.hlStyles = [...this.styles];
     }
 
+    /**
+     * 合并窗口：几份完整的文本分别着色（各自从文件开头算起）。识别不出语言、没有语法或文件太大时返回 undefined。
+     */
+    async highlightTexts(filePath: string, docs: string[][]): Promise<{ hl: number[][][]; styles: string[] } | undefined> {
+        const chars = docs.reduce((sum, d) => sum + d.reduce((n, l) => n + l.length, 0), 0);
+        if (docs.some((d) => d.length > kMaxLines) || chars > kMaxChars * 2) {
+            return undefined;
+        }
+        const grammar = await this.grammarFor(filePath);
+        if (!grammar) {
+            return undefined;
+        }
+        const colorMap = this.registry!.getColorMap();
+        const deadline = Date.now() + kTimeBudgetMs * 2;
+        const hl = docs.map((d) => this.tokenize(grammar, d, colorMap, deadline));
+        return { hl, styles: [...this.styles] };
+    }
+
     private async grammarFor(filePath: string): Promise<IGrammar | undefined> {
         await loadOniguruma();
         const index = (this.index ??= buildLanguageIndex());

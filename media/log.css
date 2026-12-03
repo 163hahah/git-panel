@@ -114,8 +114,45 @@ a:hover {
     width: 170px;
 }
 
+/* 作者：输入框 + 右侧下拉按钮，看起来就是可选择的 */
+.combo {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
 #f-author {
-    width: 110px;
+    width: 130px;
+    padding-right: 22px;
+}
+
+/* 有内容时原生清除按钮会和下拉按钮重叠，隐藏掉；清空可选「全部作者」 */
+#f-author::-webkit-search-cancel-button {
+    display: none;
+}
+
+.combo-btn {
+    position: absolute;
+    right: 1px;
+    top: 1px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--dim);
+    border: none;
+    border-radius: 2px;
+}
+
+.combo-btn:hover {
+    color: var(--vscode-foreground);
+}
+
+.combo-btn svg {
+    width: 14px;
+    height: 14px;
 }
 
 #f-path {
@@ -155,6 +192,11 @@ button:hover {
     align-items: center;
     justify-content: center;
     font-size: 14px;
+}
+
+.icon-btn svg {
+    width: 14px;
+    height: 14px;
 }
 
 .icon-btn.on {
@@ -200,8 +242,23 @@ button:hover {
 }
 
 .chip-label,
+.chip-act,
 .chip-x {
     flex-shrink: 0;
+}
+
+/* 芯片里的操作按钮（如待推送视图里的 Push） */
+.chip-act {
+    cursor: pointer;
+    padding: 0 6px;
+    line-height: 16px;
+    border-radius: 8px;
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+}
+
+.chip-act:hover {
+    background: var(--vscode-button-hoverBackground);
 }
 
 .chip-x {
@@ -378,10 +435,18 @@ button:hover {
 }
 
 .b-icon {
-    width: 12px;
-    text-align: center;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     color: var(--dim);
-    font-size: 11px;
+}
+
+.b-icon svg {
+    width: 15px;
+    height: 15px;
 }
 
 .b-icon.current {
@@ -399,6 +464,47 @@ button:hover {
 .track {
     font-size: 0.85em;
     color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--g0));
+}
+
+.track[data-bact] {
+    cursor: pointer;
+    padding: 0 2px;
+    border-radius: 3px;
+}
+
+.track[data-bact]:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+    text-decoration: underline;
+}
+
+/* 分支行悬停才出现的快捷按钮 */
+.b-acts {
+    display: none;
+    gap: 1px;
+    flex-shrink: 0;
+}
+
+.t-item:hover .b-acts {
+    display: inline-flex;
+}
+
+.b-act {
+    width: 20px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 3px;
+    color: var(--vscode-icon-foreground, currentColor);
+}
+
+.b-act:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+}
+
+.b-act svg {
+    width: 14px;
+    height: 14px;
 }
 
 .track.gone {
@@ -466,6 +572,16 @@ button:hover {
 }
 
 .row:hover {
+    background: var(--hover);
+}
+
+/* HEAD 所在行：左侧强调色竖线 + 淡底色，滚动时一眼能认出来；放在 .row.selected 之前，选中时以选中色为准 */
+.row.head {
+    background: color-mix(in srgb, var(--vscode-button-background, #0e639c) 12%, transparent);
+    box-shadow: inset 3px 0 0 var(--vscode-button-background, #0e639c);
+}
+
+.row.head:not(.selected):hover {
     background: var(--hover);
 }
 
@@ -602,9 +718,9 @@ button:hover {
 .f6 { fill: var(--g6); }
 .f7 { fill: var(--g7); }
 
-.node.head {
-    stroke: var(--vscode-foreground);
-    stroke-width: 1.5;
+.node.head-ring {
+    fill: none;
+    stroke-width: 1.6;
 }
 
 .labels {
@@ -630,18 +746,29 @@ button:hover {
     border: 1px solid transparent;
 }
 
+.label svg {
+    width: 12px;
+    height: 12px;
+    margin-right: 3px;
+    vertical-align: -2px;
+    stroke-width: 1.5;
+}
+
 .label.local {
     color: var(--g1);
     border-color: color-mix(in srgb, var(--g1) 55%, transparent);
     background: color-mix(in srgb, var(--g1) 12%, transparent);
 }
 
+/* HEAD 标签（当前分支 / 游离 HEAD）：实心强调色，和分支、远程、标签的描边样式区分开 */
 .label.local.current,
 .label.head {
-    color: var(--g5);
-    border-color: color-mix(in srgb, var(--g5) 70%, transparent);
-    background: color-mix(in srgb, var(--g5) 15%, transparent);
+    color: var(--vscode-button-foreground, #fff);
+    border-color: var(--vscode-button-background, #0e639c);
+    background: var(--vscode-button-background, #0e639c);
     font-weight: 600;
+    max-width: 300px;
+    flex-shrink: 0;
 }
 
 .label.remote {
@@ -1189,6 +1316,10 @@ button:hover {
     position: fixed;
     z-index: 100;
     min-width: 180px;
+    /* 面板高度不够时菜单内滚动，避免底部的项被遮住 */
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 4px 0;
     background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
     color: var(--vscode-menu-foreground, var(--vscode-foreground));

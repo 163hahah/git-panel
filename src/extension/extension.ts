@@ -5,6 +5,7 @@ import { Actions, describeOperation } from "./actions";
 import { Git } from "./git";
 import type { GitExtension } from "./gitApi";
 import { LogViewProvider } from "./logView";
+import { MergeTool } from "./mergeTool";
 import { RepoTracker } from "./repoTracker";
 import { kRevisionScheme, RevisionContentProvider, workingUriOf } from "./revisionContent";
 
@@ -98,6 +99,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         toggleFavorite: (root, ref) => provider.toggleFavorite(root, ref),
         showConflicts: () => provider.showConflicts(),
         globalState: context.globalState,
+        openMergeTool: (request) => mergeTool.open(request),
+    });
+    const mergeTool = new MergeTool(context.extensionUri, git, {
+        acceptSide: (root, file, side) => actions.resolveConflicts([file], side, root),
+        openBuiltin: (root, file) => actions.openBuiltinMerge(root, file),
+        refresh: () => provider.refresh(),
     });
 
     /**
@@ -206,6 +213,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         tracker,
         provider,
+        mergeTool,
         statusBar,
         historyItem,
         compareItem,

@@ -58,7 +58,7 @@ function toLines(diff: FileDiff): Line[] {
  * 一行文字的 HTML：按 token 切段套上样式类 hlN，mark 范围内再加 ch（行内改动高亮）。
  * 没有 token 也没有 mark 时就是转义后的纯文本。
  */
-function textHtml(s: string, tokens: number[] | undefined, mark: [number, number] | undefined): string {
+export function textHtml(s: string, tokens: number[] | undefined, mark: [number, number] | undefined): string {
     if (!tokens?.length && !mark) {
         return esc(s);
     }
@@ -108,7 +108,7 @@ export function diffStats(diff: FileDiff): { added: number; removed: number } {
  * 一对删除行 / 新增行的字符级标记范围：去掉公共前后缀，中间部分高亮。
  * 两行完全不同时不标记，避免整行高亮成一片。
  */
-function inlinePair(a: string, b: string): [[number, number], [number, number]] | undefined {
+export function inlinePair(a: string, b: string): [[number, number], [number, number]] | undefined {
     const max = Math.min(a.length, b.length);
     let p = 0;
     while (p < max && a[p] === b[p]) {

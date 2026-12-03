@@ -199,6 +199,17 @@ export interface DetailsPayload {
     files: ChangedFile[];
     /** 包含该提交的分支，异步补充 */
     containedIn?: string[];
+    /** 分支间文件比较（hashes 为 branchCompareKey）：files 是 ref 自分叉点以来的改动 */
+    compare?: BranchCompare;
+}
+
+export interface BranchCompare {
+    /** 要看改动的分支 */
+    ref: string;
+    /** 对照的分支（通常是当前分支） */
+    base: string;
+    /** 两者的分叉点；没有共同祖先时为空，此时 from 是 base 的最新提交（两端直接对比） */
+    mergeBase?: string;
 }
 
 /** 面板内嵌对比的数据：单个文件在两个版本之间的逐行差异，带全文上下文 */
@@ -284,7 +295,8 @@ export type WebviewMessage =
     | { type: "setPinned"; pinned: boolean }
     | { type: "refresh" }
     | { type: "fetch" }
-    | { type: "branchAction"; action: BranchAction; ref: string; remote: boolean }
+    /** followCheckout：checkout 成功后把提交列表过滤为切换到的分支（分支行悬停的 Checkout 图标） */
+    | { type: "branchAction"; action: BranchAction; ref: string; remote: boolean; followCheckout?: boolean }
     | { type: "commitAction"; action: CommitAction; hash: string; subject?: string }
     /** 把 oldest ~ newest（含两端）的提交压缩成一个；newest 为空表示到 HEAD */
     | { type: "squashCommits"; oldest: string; newest?: string }
@@ -337,3 +349,18 @@ export const kUncommitted = "*uncommitted*";
 
 /** DetailsPayload.to 取这个值时，右侧是工作区中的文件 */
 export const kWorkingTree = "*working-tree*";
+
+/** 分支间文件比较的伪哈希前缀，后接 JSON [base, ref]，作为 loadDetails 的 hashes[0] */
+export const kBranchCompare = "*branch-compare*";
+
+export function branchCompareKey(base: string, ref: string): string {
+    return kBranchCompare + JSON.stringify([base, ref]);
+}
+
+export function parseBranchCompareKey(key: string): { base: string; ref: string } | undefined {
+    if (!key.startsWith(kBranchCompare)) {
+        return undefined;
+    }
+    const [base, ref] = JSON.parse(key.slice(kBranchCompare.length)) as [string, string];
+    return { base, ref };
+}

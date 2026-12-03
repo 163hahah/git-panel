@@ -10,7 +10,7 @@ import type {
     Refs,
     WebviewMessage,
 } from "../shared/protocol";
-import { kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol";
+import { kEmptyTree, kUncommitted, kWorkingTree, parseBranchCompareKey } from "../shared/protocol";
 import type { Actions } from "./actions";
 import { GitError, type Git } from "./git";
 import { Highlighter } from "./highlighter";
@@ -309,7 +309,7 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     }
                     return;
                 case "branchAction":
-                    await this.getActions().branchAction(m.action, m.ref, m.remote);
+                    await this.getActions().branchAction(m.action, m.ref, m.remote, m.followCheckout);
                     return;
                 case "commitAction":
                     await this.getActions().commitAction(m.action, m.hash, m.subject);
@@ -420,6 +420,21 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 this.git.getOperation(root).catch(() => undefined),
             ]);
             payload = { hashes, from: "HEAD", to: kWorkingTree, files: this.withResolvedConflicts(root, op, files) };
+            this.post({ type: "details", root, payload });
+            return;
+        }
+        const compare = parseBranchCompareKey(hashes[0]);
+        if (compare) {
+            // 与 MR 的「Files changed」一致：ref 自分叉点以来的改动（git diff base...ref）。
+            // 用解析出的哈希而不是分支名，打开的 diff 不会因为分支之后移动而变化
+            const tip = (rev: string) => this.git.exec(root, ["rev-parse", "--verify", `${rev}^{commit}`]).then((s) => s.trim());
+            const [baseHash, to] = await Promise.all([tip(compare.base), tip(compare.ref)]);
+            const mergeBase = await this.git.exec(root, ["merge-base", baseHash, to]).then(
+                (s) => s.trim() || undefined,
+                () => undefined
+            );
+            const from = mergeBase ?? baseHash;
+            payload = { hashes, from, to, files: await this.git.getChangedFiles(root, from, to), compare: { ...compare, mergeBase } };
             this.post({ type: "details", root, payload });
             return;
         }

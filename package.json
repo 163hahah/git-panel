@@ -2,7 +2,7 @@
   "name": "git-workbench-ws",
   "displayName": "Git 工作台",
   "description": "仿 WebStorm 操作界面风格的 Git 工具窗口：分支树、提交图、文件历史与内嵌对比，常用分支/提交操作，自动跟随当前仓库。",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "icon": "media/logo.png",
   "publisher": "ai-liangliang",
   "license": "MIT",

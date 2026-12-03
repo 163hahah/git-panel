@@ -16,7 +16,15 @@ import type {
     WebviewMessage,
     WorkingAction,
 } from "../shared/protocol.js";
-import { conflictKindText, kConflictSides, kEmptyTree, kUncommitted, kWorkingTree } from "../shared/protocol.js";
+import {
+    branchCompareKey,
+    conflictKindText,
+    kConflictSides,
+    kEmptyTree,
+    kUncommitted,
+    kWorkingTree,
+    parseBranchCompareKey,
+} from "../shared/protocol.js";
 import { GraphLayout, type GraphRow } from "../shared/graph.js";
 import { diffStats, renderDiff, type DiffMode } from "./diffView.js";
 
@@ -86,6 +94,10 @@ let autoSelectFirst = false;
 let hasWorkingRow = false;
 /** 收到「定位冲突文件」时日志还没加载出这一行：加载完后选中 */
 let pendingConflicts = false;
+/** 点了「定位到 HEAD」时 HEAD 还没加载出来：继续翻页，找到后选中 */
+let pendingLocateHead = false;
+/** 当前仓库已见过的提交作者（作者下拉的候选），切换仓库时清空 */
+const knownAuthors = new Set<string>();
 /** 选中的提交，按列表顺序（较新在前），最多 2 个 */
 let selected: string[] = [];
 /** 选中的是 stash（不在提交列表里）时为它的哈希 */
@@ -198,7 +210,9 @@ function showMenu(x: number, y: number, items: MenuItem[]): void {
                 : `<div class="menu-item${item.danger ? " danger" : ""}${item.disabled ? " disabled" : ""}" data-i="${i}">${esc(item.label)}</div>`
         )
         .join("");
+    delete menu.dataset.owner;
     menu.classList.remove("hidden");
+    menu.scrollTop = 0;
     const rect = menu.getBoundingClientRect();
     menu.style.left = Math.max(0, Math.min(x, window.innerWidth - rect.width - 4)) + "px";
     menu.style.top = Math.max(0, Math.min(y, window.innerHeight - rect.height - 4)) + "px";
@@ -228,11 +242,15 @@ function buildShell(): void {
   <button id="pin" class="icon-btn" title="锁定当前仓库"></button>
   <button id="refresh" class="icon-btn" title="刷新">⟳</button>
   <button id="fetch" class="text-btn" title="git fetch --all --prune">Fetch</button>
+  <button id="goto-head" class="icon-btn" title="定位到 HEAD">${kTreeIcons.head}</button>
   <span class="tb-sep"></span>
   <span id="f-history" class="chip active history hidden" title="正在查看该路径的历史"></span>
   <input id="f-text" type="search" placeholder="提交信息 / 哈希" spellcheck="false">
   <span id="f-branch" class="chip" title="点击左侧分支进行过滤，Ctrl 点击可多选"></span>
-  <input id="f-author" type="search" placeholder="作者" list="authors" spellcheck="false">
+  <span class="combo">
+    <input id="f-author" type="search" placeholder="作者" list="authors" spellcheck="false">
+    <button id="f-author-btn" class="combo-btn" title="选择作者"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </span>
   <datalist id="authors"></datalist>
   <input id="f-since" type="date" title="起始日期">
   <span class="dim">–</span>
@@ -267,6 +285,7 @@ function buildShell(): void {
     $("pin").addEventListener("click", () => post({ type: "setPinned", pinned: !pinned }));
     $("refresh").addEventListener("click", () => post({ type: "refresh" }));
     $("fetch").addEventListener("click", () => post({ type: "fetch" }));
+    $("goto-head").addEventListener("click", locateHead);
 
     const onText = debounce(() => {
         filter.text = ($("f-text") as HTMLInputElement).value;
@@ -283,6 +302,17 @@ function buildShell(): void {
     for (const id of ["f-text", "f-author", "f-path"]) {
         $(id).addEventListener("input", onText);
     }
+    // 作者下拉：document 的 mousedown 会先关掉菜单，这里记下按下时菜单是否已打开，再次点击时只关闭不重开
+    let authorMenuWasOpen = false;
+    $("f-author-btn").addEventListener("mousedown", () => {
+        const menu = $("menu");
+        authorMenuWasOpen = !menu.classList.contains("hidden") && menu.dataset.owner === "author";
+    });
+    $("f-author-btn").addEventListener("click", () => {
+        if (!authorMenuWasOpen) {
+            showAuthorMenu();
+        }
+    });
     for (const id of ["f-since", "f-until"]) {
         $(id).addEventListener("change", () => {
             filter.since = ($("f-since") as HTMLInputElement).value;
@@ -305,8 +335,14 @@ function buildShell(): void {
         }
     });
     $("f-branch").addEventListener("click", (e) => {
-        if ((e.target as HTMLElement).classList.contains("chip-x")) {
+        const el = e.target as HTMLElement;
+        if (el.classList.contains("chip-x")) {
             setBranchFilter([]);
+        } else if (el.dataset.chipAct === "push" && e.detail <= 1) {
+            const track = trackFilterInfo();
+            if (track) {
+                post({ type: "branchAction", action: "push", ref: track.branch, remote: false });
+            }
         }
     });
 
@@ -324,8 +360,7 @@ function buildShell(): void {
     });
 
     $("branch-search").addEventListener("input", renderBranches);
-    $("branch-tree").addEventListener("click", onBranchClick);
-    $("branch-tree").addEventListener("contextmenu", onBranchContext);
+    $("branch-tree").addEventListener("click", onBranchClick);    $("branch-tree").addEventListener("contextmenu", onBranchContext);
 
     const scroll = $("log-scroll");
     scroll.addEventListener("scroll", () => {
@@ -415,6 +450,7 @@ function renderToolbar(): void {
     pin.classList.toggle("on", pinned);
     pin.title = pinned ? "已锁定：不随编辑器 / 源代码管理切换（点击解锁）" : "锁定当前仓库";
     pin.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16"><path d="M9.6 1.5 14.5 6.4l-1.2 1.2-.9-.3-2.7 2.7.3 2.8-1.2 1.2-2.8-2.8L2.5 14.5l-.9-.1-.1-.9 3.3-3.5L2 7.2 3.2 6l2.8.3 2.7-2.7-.3-.9z" fill="${pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.1"/></svg>`;
+    $("goto-head").title = refs?.head ? `定位到 HEAD（${refs.headBranch ?? `游离 ${refs.head.slice(0, 8)}`}）` : "定位到 HEAD";
 }
 
 function renderBanner(): void {
@@ -449,10 +485,20 @@ function renderBranchChip(): void {
         chip.innerHTML = "分支：全部";
         chip.title = "点击左侧分支进行过滤，Ctrl 点击可多选";
         chip.classList.remove("active");
+        return;
+    }
+    chip.classList.add("active");
+    const track = trackFilterInfo();
+    if (track) {
+        const push = track.kind === "push";
+        chip.innerHTML =
+            `<span class="chip-text">${push ? "待推送" : "待拉取"}：${esc(track.branch)}（${track.count}）</span>` +
+            (push && track.count > 0 ? `<span class="chip-act" data-chip-act="push" title="Push ${esc(track.branch)}">Push</span>` : "") +
+            `<span class="chip-x" title="清除分支过滤">×</span>`;
+        chip.title = `${push ? "本地有、上游还没有的提交" : "上游有、本地还没有的提交"}\n${filter.branches[0]}`;
     } else {
         chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span><span class="chip-x" title="清除分支过滤">×</span>`;
         chip.title = filter.branches.join("\n");
-        chip.classList.add("active");
     }
 }
 
@@ -505,6 +551,39 @@ function setBranchFilter(branches: string[]): void {
     reloadLog(true);
 }
 
+/** 提交列表只显示本地分支待推送（push）/ 待拉取（pull）的提交；再点一次同一个数字取消 */
+function showTrackCommits(branch: string, kind: "push" | "pull"): void {
+    const upstream = refs?.local.find((b) => b.name === branch)?.upstream;
+    if (!upstream) {
+        return;
+    }
+    const range = kind === "push" ? `${upstream}..${branch}` : `${branch}..${upstream}`;
+    setBranchFilter(filter.branches.length === 1 && filter.branches[0] === range ? [] : [range]);
+}
+
+/** 当前分支过滤正好是某个本地分支与其上游之间的范围时，返回待推送 / 待拉取信息 */
+function trackFilterInfo(): { kind: "push" | "pull"; branch: string; count: number } | undefined {
+    const range = filter.branches.length === 1 ? filter.branches[0] : "";
+    const i = range.indexOf("..");
+    if (i <= 0 || range.includes("...")) {
+        return undefined;
+    }
+    const from = range.slice(0, i);
+    const to = range.slice(i + 2);
+    for (const b of refs?.local ?? []) {
+        if (!b.upstream) {
+            continue;
+        }
+        if (from === b.upstream && to === b.name) {
+            return { kind: "push", branch: b.name, count: b.ahead ?? 0 };
+        }
+        if (from === b.name && to === b.upstream) {
+            return { kind: "pull", branch: b.name, count: b.behind ?? 0 };
+        }
+    }
+    return undefined;
+}
+
 // ------------------------------------------------------------------ 分支树
 
 interface TreeNode {
@@ -536,6 +615,25 @@ function buildTree(rootPath: string, items: { name: string; display: string; dat
     return root;
 }
 
+/** 分支树图标：16×16 线条 SVG，颜色跟随 currentColor */
+const kTreeIcon = (body: string, fill = "none") =>
+    `<svg viewBox="0 0 16 16" fill="${fill}" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const kBranchPath = `<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="4.5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`;
+const kTreeIcons = {
+    branch: kTreeIcon(kBranchPath),
+    current: kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7" fill="currentColor"/><circle cx="4.5" cy="12.5" r="1.7" fill="currentColor"/><circle cx="11.5" cy="4.5" r="1.7" fill="currentColor"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`),
+    remote: kTreeIcon(`<path d="M4.6 12.5h6.9a2.8 2.8 0 0 0 .3-5.6 3.9 3.9 0 0 0-7.5-.3A3 3 0 0 0 4.6 12.5z"/>`),
+    all: kTreeIcon(`<circle cx="3.5" cy="3.5" r="1.5"/><circle cx="3.5" cy="12.5" r="1.5"/><circle cx="8.5" cy="5" r="1.5"/><circle cx="13" cy="6.5" r="1.5"/><path d="M3.5 5v6M8.5 6.5c0 2.5-5 1.8-5 4.5M13 8c0 2.8-9.5 1.5-9.5 3"/>`),
+    head: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2" fill="currentColor"/>`),
+    tag: kTreeIcon(`<path d="M2.5 2.5h5.3l5.7 5.7-5.3 5.3-5.7-5.7z"/><circle cx="5.4" cy="5.4" r="1" fill="currentColor"/>`),
+    stash: kTreeIcon(`<rect x="2" y="3" width="12" height="3.2" rx=".8"/><path d="M3 6.2v6.3h10V6.2M6.5 9h3"/>`),
+    // 分支行悬停按钮
+    checkout: kTreeIcon(`<path d="M9 3.5h3.5v9H9M2.5 8h7M6.5 5l3 3-3 3"/>`),
+    compare: kTreeIcon(`<path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13"/>`),
+    pull: kTreeIcon(`<path d="M8 2.5v8.5M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/>`),
+    push: kTreeIcon(`<path d="M8 13.5V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10"/>`),
+};
+
 function renderBranches(): void {
     const tree = $("branch-tree");
     if (!refs) {
@@ -547,12 +645,30 @@ function renderBranches(): void {
     const fav = new Set(refs.favorites);
     const html: string[] = [];
 
+    const cur = refs.headBranch ?? "HEAD";
     const item = (ref: string, text: string, depth: number, b: NonNullable<TreeNode["branch"]>) => {
         const track = b.gone
             ? `<span class="track gone" title="上游已删除">gone</span>`
-            : [b.ahead ? `<span class="track" title="待推送">↑${b.ahead}</span>` : "", b.behind ? `<span class="track" title="待拉取">↓${b.behind}</span>` : ""].join("");
-        const icon = b.current ? `<span class="b-icon current" title="当前分支">●</span>` : `<span class="b-icon">${b.remote ? "☁" : "⑂"}</span>`;
-        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${track}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span></div>`;
+            : [
+                  // 数字只负责查看；Push / Pull 走悬停按钮或右键菜单，避免误推
+                  b.ahead ? `<span class="track" data-bact="viewAhead" title="${b.ahead} 个提交待推送，点击查看">↑${b.ahead}</span>` : "",
+                  b.behind ? `<span class="track" data-bact="viewBehind" title="上游有 ${b.behind} 个新提交待拉取，点击查看">↓${b.behind}</span>` : "",
+              ].join("");
+        // 悬停时出现的快捷按钮：当前分支 Pull / Push，其他分支 Checkout / 比较文件；其余操作走右键菜单
+        const acts: [string, string, string][] = b.current
+            ? [
+                  ["pull", "Pull：拉取并合并上游", kTreeIcons.pull],
+                  ["push", "Push…", kTreeIcons.push],
+              ]
+            : [
+                  ["checkout", b.remote ? "Checkout：建本地跟踪分支" : "Checkout", kTreeIcons.checkout],
+                  ["compareFiles", `比较文件：${ref} 相对 ${cur} 改了哪些文件`, kTreeIcons.compare],
+              ];
+        const quick = `<span class="b-acts">${acts.map(([a, t, ic]) => `<span class="b-act" data-bact="${a}" title="${esc(t)}">${ic}</span>`).join("")}</span>`;
+        const icon = b.current
+            ? `<span class="b-icon current" title="当前分支">${kTreeIcons.current}</span>`
+            : `<span class="b-icon">${b.remote ? kTreeIcons.remote : kTreeIcons.branch}</span>`;
+        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${track}${quick}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span></div>`;
     };
     const folder = (key: string, label: string, depth: number, count?: number) => {
         const collapsed = isCollapsed(key);
@@ -576,9 +692,9 @@ function renderBranches(): void {
         }
     };
 
-    html.push(`<div class="t-item special${filter.branches.length === 0 ? " active" : ""}" data-all="1"><span class="b-icon">⊛</span><span class="t-label">全部分支</span></div>`);
+    html.push(`<div class="t-item special${filter.branches.length === 0 ? " active" : ""}" data-all="1"><span class="b-icon">${kTreeIcons.all}</span><span class="t-label">全部分支</span></div>`);
     if (refs.head) {
-        html.push(`<div class="t-item special${active.has("HEAD") ? " active" : ""}" data-ref="HEAD" data-remote="0"><span class="b-icon">⌂</span><span class="t-label">HEAD（${esc(refs.headBranch ?? refs.head.slice(0, 8))}）</span></div>`);
+        html.push(`<div class="t-item special${active.has("HEAD") ? " active" : ""}" data-ref="HEAD" data-remote="0"><span class="b-icon">${kTreeIcons.head}</span><span class="t-label">HEAD（${esc(refs.headBranch ?? refs.head.slice(0, 8))}）</span></div>`);
     }
 
     const localData = refs.local.map((b) => ({
@@ -595,7 +711,7 @@ function renderBranches(): void {
     // 标签按版本号倒序，新的在前
     const tagNames = [...new Set(refs.tags.map((t) => t.name))].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
     const tagItem = (name: string, depth: number) =>
-        `<div class="t-item tag-item${active.has(name) ? " active" : ""}" data-ref="${esc(name)}" data-remote="0" data-tag="1" style="padding-left:${8 + depth * 12}px" title="标签 ${esc(name)}"><span class="b-icon">⌖</span><span class="t-label">${esc(name)}</span></div>`;
+        `<div class="t-item tag-item${active.has(name) ? " active" : ""}" data-ref="${esc(name)}" data-remote="0" data-tag="1" style="padding-left:${8 + depth * 12}px" title="标签 ${esc(name)}"><span class="b-icon">${kTreeIcons.tag}</span><span class="t-label">${esc(name)}</span></div>`;
 
     if (query) {
         const matches = [...localData, ...remoteData].filter((b) => b.name.toLowerCase().includes(query));
@@ -644,7 +760,7 @@ function renderBranches(): void {
                 const { text, branch } = stashText(s);
                 html.push(
                     `<div class="t-item stash-item${selectedStash === s.hash ? " active" : ""}" data-stash="${s.hash}" style="padding-left:20px" title="${esc(s.ref)}  ${esc(s.message)}\n${formatDate(s.date, true)}\n单击查看改动，右键应用 / 恢复 / 删除">` +
-                        `<span class="b-icon">⧉</span><span class="t-label">${esc(text)}</span>${branch ? `<span class="dim stash-branch">${esc(branch)}</span>` : ""}</div>`
+                        `<span class="b-icon">${kTreeIcons.stash}</span><span class="t-label">${esc(text)}</span>${branch ? `<span class="dim stash-branch">${esc(branch)}</span>` : ""}</div>`
                 );
             }
         }
@@ -682,11 +798,42 @@ function selectStash(hash: string): void {
     post({ type: "loadDetails", hashes: [hash], stash: true });
 }
 
+/** 分支间文件比较：右侧详情列出 ref 自与 base 分叉以来改动的文件（同 MR 的 Files changed） */
+function compareBranchFiles(ref: string, base: string): void {
+    if (selectedStash) {
+        selectedStash = undefined;
+        renderBranches();
+    }
+    selected = [branchCompareKey(base, ref)];
+    renderRows();
+    requestDetails();
+}
+
+/** 分支行上的快捷操作：悬停按钮、可点击的 ↑↓ */
+function runBranchQuickAction(action: string, ref: string, remote: boolean): void {
+    if (action === "viewAhead" || action === "viewBehind") {
+        showTrackCommits(ref, action === "viewAhead" ? "push" : "pull");
+    } else if (action === "compareFiles") {
+        compareBranchFiles(ref, refs?.headBranch ?? "HEAD");
+    } else {
+        post({ type: "branchAction", action: action as BranchAction, ref, remote, followCheckout: action === "checkout" });
+    }
+}
+
 function onBranchClick(e: MouseEvent): void {
     const target = e.target as HTMLElement;
     const star = target.closest<HTMLElement>("[data-star]");
     if (star) {
         post({ type: "toggleFavorite", ref: star.dataset.star! });
+        return;
+    }
+    const quick = target.closest<HTMLElement>("[data-bact]");
+    const quickRow = quick?.closest<HTMLElement>(".t-item");
+    if (quick && quickRow?.dataset.ref) {
+        // 连点时只执行一次
+        if (e.detail <= 1) {
+            runBranchQuickAction(quick.dataset.bact!, quickRow.dataset.ref, quickRow.dataset.remote === "1");
+        }
         return;
     }
     const el = target.closest<HTMLElement>(".t-item");
@@ -805,7 +952,8 @@ function branchMenu(ref: string, remote: boolean): MenuItem[] {
     if (!isCurrent) {
         items.push(
             "-",
-            { label: `与 ${cur} 比较`, run: act("compareWithCurrent") },
+            { label: `与 ${cur} 比较文件`, run: () => compareBranchFiles(ref, cur) },
+            { label: `与 ${cur} 比较提交`, run: act("compareWithCurrent") },
             { label: `合并到 ${cur}`, run: act("mergeIntoCurrent") },
             { label: `将 ${cur} 变基到 ${ref}`, run: act("rebaseCurrentOnto") }
         );
@@ -862,10 +1010,13 @@ function rebuildLabels(): void {
         if (sameRemote) {
             merged.add(sameRemote);
         }
+        const text = sameRemote ? `${sameRemote.slice(0, sameRemote.indexOf("/"))} & ${b.name}` : b.name;
+        const isCurrent = b.name === refs.headBranch;
         add(b.hash, {
-            text: sameRemote ? `${sameRemote.slice(0, sameRemote.indexOf("/"))} & ${b.name}` : b.name,
+            // 当前分支写明 HEAD，和 git log --decorate 的写法一致
+            text: isCurrent ? `HEAD → ${text}` : text,
             kind: "local",
-            current: b.name === refs.headBranch,
+            current: isCurrent,
             branch: b.name,
         });
     }
@@ -881,7 +1032,7 @@ function rebuildLabels(): void {
         add(s.base, { text: s.ref, kind: "stash", stash: s.hash });
     }
     if (refs.head && !refs.headBranch) {
-        add(refs.head, { text: "HEAD", kind: "head", current: true });
+        add(refs.head, { text: "HEAD（游离）", kind: "head", current: true });
     }
     for (const list of labels.values()) {
         list.sort((a, b) => Number(!!b.current) - Number(!!a.current));
@@ -917,7 +1068,8 @@ function graphSvg(row: GraphRow, isHead: boolean, isWorking = false): string {
         isWorking
             ? `<circle class="node working g${row.color}" cx="${cx}" cy="${mid}" r="3.5"/>`
             : isHead
-            ? `<circle class="node head f${row.color}" cx="${cx}" cy="${mid}" r="4.5"/>`
+            ? // 靶心：外圈 + 实心点，和普通节点区分开
+              `<circle class="node head-ring g${row.color}" cx="${cx}" cy="${mid}" r="5.5"/><circle class="node f${row.color}" cx="${cx}" cy="${mid}" r="3"/>`
             : `<circle class="node f${row.color}" cx="${cx}" cy="${mid}" r="${row.merge ? 3 : 3.5}"/>`
     );
     return `<svg width="${w}" height="${h}">${parts.join("")}</svg>`;
@@ -946,10 +1098,16 @@ function labelHtml(list: Label[] | undefined): string {
                         ? `${l.text}：${findStash(l.stash)?.message ?? ""}\n单击查看改动，右键应用 / 恢复 / 删除`
                         : l.kind === "tag"
                           ? `标签 ${l.text}（右键操作）`
-                          : l.branch
-                            ? `${l.kind === "remote" ? "远程分支" : "分支"} ${l.text}（右键：检出 / 合并 / 变基等）`
-                            : l.text;
-                return `<span class="label ${l.kind}${l.current ? " current" : ""}"${data} title="${esc(title)}">${l.current ? "◆ " : ""}${esc(l.text)}</span>`;
+                          : l.kind === "local" && l.current
+                            ? `当前分支 ${l.branch}（HEAD 所在位置）\n右键：Pull / Push / 新建分支等`
+                            : l.branch
+                              ? `${l.kind === "remote" ? "远程分支" : "分支"} ${l.text}（右键：检出 / 合并 / 变基等）`
+                              : l.kind === "head"
+                                ? `游离 HEAD：当前检出的是这个提交，不在任何分支上`
+                                : l.text;
+                const icon =
+                    l.kind === "local" ? (l.current ? kTreeIcons.head : kTreeIcons.branch) : kTreeIcons[l.kind === "remote" ? "remote" : l.kind === "tag" ? "tag" : l.kind === "stash" ? "stash" : "head"];
+                return `<span class="label ${l.kind}${l.current ? " current" : ""}"${data} title="${esc(title)}">${icon}${esc(l.text)}</span>`;
             })
             .join("") +
         (more > 0 ? `<span class="label more" title="${esc(list.slice(3).map((l) => l.text).join("\n"))}">+${more}</span>` : "") +
@@ -1031,10 +1189,41 @@ function maybeLoadMore(): void {
         return;
     }
     if (scroll.scrollTop + scroll.clientHeight > commits.length * kRowHeight - 30 * kRowHeight) {
-        loading = true;
-        $("progress").classList.add("on");
-        post({ type: "loadLog", requestId, filter: { ...filter, branches: [...filter.branches] }, skip: realCount() });
+        loadNextPage();
     }
+}
+
+function loadNextPage(): void {
+    loading = true;
+    $("progress").classList.add("on");
+    post({ type: "loadLog", requestId, filter: { ...filter, branches: [...filter.branches] }, skip: realCount() });
+}
+
+/** 滚动到 HEAD 并选中；还没加载到就继续翻页，每页返回后由 onLog 再调用一次 */
+function locateHead(): void {
+    const head = refs?.head;
+    if (!head) {
+        pendingLocateHead = false;
+        toast(current ? "空仓库，还没有 HEAD" : "没有打开 Git 仓库");
+        return;
+    }
+    if (indexOf.has(head)) {
+        pendingLocateHead = false;
+        revealCommit(head);
+        $("log-scroll").focus();
+        return;
+    }
+    if (loading || hasMore) {
+        pendingLocateHead = true;
+        if (!loading) {
+            loadNextPage();
+        }
+        return;
+    }
+    pendingLocateHead = false;
+    const filtered =
+        filter.branches.length > 0 || !!(filter.text.trim() || filter.author.trim() || filter.since || filter.until || filter.path.trim());
+    toast(filtered ? "HEAD 不在当前过滤结果中，清除过滤条件后再试" : "提交列表中没有找到 HEAD");
 }
 
 /** 已加载的真实提交数（不含「未提交的改动」伪行） */
@@ -1084,15 +1273,15 @@ function onLog(m: Extract<ExtensionMessage, { type: "log" }>): void {
     loading = false;
     $("progress").classList.remove("on");
 
-    if (m.skip === 0 && !selectedStash) {
+    if (m.skip === 0 && !selectedStash && !parseBranchCompareKey(selected[0] ?? "")) {
         const kept = selected.filter((h) => indexOf.has(h));
         if (kept.length !== selected.length) {
             selected = kept;
             requestDetails();
         }
     }
+    updateAuthors(m.commits);
     if (m.skip === 0) {
-        updateAuthors();
         if (pendingConflicts) {
             pendingConflicts = false;
             if (hasWorkingRow) {
@@ -1108,13 +1297,46 @@ function onLog(m: Extract<ExtensionMessage, { type: "log" }>): void {
             }
         }
     }
+    if (pendingLocateHead) {
+        locateHead();
+    }
     renderRows();
     maybeLoadMore();
 }
 
-function updateAuthors(): void {
-    const names = [...new Set(commits.map((c) => c.author))].slice(0, 200);
-    $("authors").innerHTML = names.map((n) => `<option value="${esc(n)}">`).join("");
+/** 把新加载的提交作者并入候选；按仓库累积，按作者过滤后列表不会缩成只剩一个人 */
+function updateAuthors(list: Commit[]): void {
+    const before = knownAuthors.size;
+    for (const c of list) {
+        if (c.author && knownAuthors.size < 200) {
+            knownAuthors.add(c.author);
+        }
+    }
+    if (knownAuthors.size === before) {
+        return;
+    }
+    $("authors").innerHTML = [...knownAuthors].map((n) => `<option value="${esc(n)}">`).join("");
+}
+
+function setAuthorFilter(author: string): void {
+    ($("f-author") as HTMLInputElement).value = author;
+    if (author !== filter.author) {
+        filter.author = author;
+        reloadLog(true);
+    }
+}
+
+function showAuthorMenu(): void {
+    const rect = $("f-author").closest(".combo")!.getBoundingClientRect();
+    const cur = filter.author.trim();
+    const mark = (on: boolean, text: string) => `${on ? "✓ " : "  "}${text}`;
+    const items: MenuItem[] = [
+        { label: mark(!cur, "全部作者"), run: () => setAuthorFilter("") },
+        ...(knownAuthors.size ? ["-" as const] : []),
+        ...[...knownAuthors].map((name) => ({ label: mark(name === cur, name), run: () => setAuthorFilter(name) })),
+    ];
+    showMenu(rect.left, rect.bottom + 2, items);
+    $("menu").dataset.owner = "author";
 }
 
 function select(hashes: string[]): void {
@@ -1157,8 +1379,8 @@ function onRowClick(e: MouseEvent): void {
         return;
     }
     const hash = commits[i].hash;
-    // 未提交的改动不参与「两个提交比较」
-    if (hash === kUncommitted || selected.includes(kUncommitted)) {
+    // 未提交的改动、分支文件比较不参与「两个提交比较」
+    if (hash === kUncommitted || selected.includes(kUncommitted) || parseBranchCompareKey(selected[0] ?? "")) {
         if (!(selected.length === 1 && selected[0] === hash)) {
             select([hash]);
         }
@@ -1770,7 +1992,9 @@ function renderDetails(): void {
             ? `未提交的改动，${changedCount} 个文件${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}<span class="dim">（对比 HEAD）</span>`
             : stash
               ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
-              : d.hashes.length === 2
+              : d.compare
+                ? `<b>${esc(d.compare.ref)}</b> 相对 <b>${esc(d.compare.base)}</b>：${d.files.length} 个文件<a class="files-toggle" data-compare="swap" title="反过来看 ${esc(d.compare.base)} 相对 ${esc(d.compare.ref)} 改了哪些文件">⇄ 反向</a>`
+                : d.hashes.length === 2
                 ? `比较 <a data-goto="${d.from}">${d.from.slice(0, 8)}</a> → <a data-goto="${d.to}">${d.to.slice(0, 8)}</a>，${d.files.length} 个文件`
                 : `${d.files.length} 个文件${d.commit && d.commit.parents.length > 1 ? `<span class="dim">（对比第一个父提交）</span>` : ""}`;
     const base = historyPath();
@@ -1782,7 +2006,12 @@ function renderDetails(): void {
             : showAllFiles
               ? `${header}<a class="files-toggle" data-toggle-files title="只列出与 ${esc(base)} 相关的文件">只看 ${name}</a>`
               : `${compareText}${name}：${relatedFiles.length} 个文件<a class="files-toggle" data-toggle-files title="同时列出这次${d.hashes.length === 2 ? "比较" : "提交"}改动的其他文件">显示全部 ${d.files.length} 个</a>`;
-    const emptyText = filtering && !showAllFiles && d.files.length ? `没有改动 ${esc(base)}` : "没有文件改动";
+    const emptyText =
+        filtering && !showAllFiles && d.files.length
+            ? `没有改动 ${esc(base)}`
+            : d.compare
+              ? `${esc(d.compare.ref)} 自分叉点以来没有文件改动（可能已全部合入 ${esc(d.compare.base)}）`
+              : "没有文件改动";
 
     let info = "";
     if (d.to === kWorkingTree) {
@@ -1803,6 +2032,22 @@ function renderDetails(): void {
     <button class="text-btn primary" data-stash-act="pop" title="应用后删除这条 stash">恢复（Pop）</button>
     <button class="text-btn" data-stash-act="apply" title="应用，保留这条 stash">应用（Apply）</button>
     <button class="text-btn danger" data-stash-act="drop">删除…</button>
+  </div>
+</div>`;
+    } else if (d.compare) {
+        const { ref, base: against, mergeBase } = d.compare;
+        info = `
+<div class="commit-info">
+  ${
+      mergeBase
+          ? `<div class="kv"><span class="k">分叉点</span><span class="v mono"><a data-goto="${mergeBase}">${mergeBase.slice(0, 8)}</a></span></div>
+  <div class="dim">列出 ${esc(ref)} 从分叉点以来改动的文件，与 MR 的「Files changed」一致，${esc(against)} 在分叉后的改动不算在内。单击文件查看差异。</div>`
+          : `<div class="dim">两个分支没有共同祖先，直接对比两端最新的提交。单击文件查看差异。</div>`
+  }
+  <div class="stash-actions">
+    <button class="text-btn" data-compare="commits" title="提交列表只显示 ${esc(ref)} 有、${esc(against)} 没有的提交">查看这些提交</button>
+    <button class="text-btn" data-compare="swap">反向比较</button>
+    <button class="text-btn" data-compare="close">关闭</button>
   </div>
 </div>`;
     } else if (d.commit) {
@@ -1919,6 +2164,22 @@ function onDetailsClick(e: MouseEvent): void {
         // 双击某一行：打开工作区文件并定位到该行（行号按这一版计算，文件之后改过的话会有偏差）
         if (e.type === "dblclick") {
             post({ type: "openWorkingFile", path: historyPath(), line: Number(diffLine.dataset.nl) });
+        }
+        return;
+    }
+    const compareAct = target.closest<HTMLElement>("[data-compare]");
+    if (compareAct) {
+        const c = details?.compare;
+        if (c && e.type === "click") {
+            const act = compareAct.dataset.compare;
+            if (act === "swap") {
+                compareBranchFiles(c.base, c.ref);
+            } else if (act === "commits") {
+                setBranchFilter([`${c.base}..${c.ref}`]);
+            } else {
+                selected = [];
+                requestDetails();
+            }
         }
         return;
     }
@@ -2042,6 +2303,9 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
                 hasMore = false;
                 loading = !!current;
                 hasWorkingRow = false;
+                pendingLocateHead = false;
+                knownAuthors.clear();
+                $("authors").innerHTML = "";
                 selected = [];
                 selectedStash = undefined;
                 details = undefined;
@@ -2072,17 +2336,21 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
                     renderBranchChip();
                 }
             }
-            if (selectedStash && !findStash(selectedStash)) {
-                // 选中的 stash 已被恢复或删除
+            const cmp = parseBranchCompareKey(selected[0] ?? "");
+            const refExists = (n: string) => n === "HEAD" || refs!.local.some((b) => b.name === n) || refs!.remote.some((b) => b.name === n);
+            if ((selectedStash && !findStash(selectedStash)) || (cmp && !(refExists(cmp.ref) && refExists(cmp.base)))) {
+                // 选中的 stash 已被恢复或删除 / 比较的分支已被删除
                 selectedStash = undefined;
                 selected = [];
                 details = undefined;
                 renderDetails();
-            } else if (selected[0] === kUncommitted) {
-                // 改动列表可能变了，重新加载
+            } else if (selected[0] === kUncommitted || cmp) {
+                // 改动列表 / 分支位置可能变了，重新加载
                 requestDetails();
             }
             rebuildLabels();
+            // 待推送 / 待拉取的数量随 refs 变化（如 Push 之后）
+            renderBranchChip();
             renderBranches();
             renderBanner();
             renderToolbar();

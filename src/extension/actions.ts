@@ -16,6 +16,7 @@ import type {
 import { conflictKindText, kConflictSides } from "../shared/protocol";
 import { GitError, type Git } from "./git";
 import type { GitExtension, GitRepository } from "./gitApi";
+import type { MergeToolRequest } from "./mergeTool";
 import { openPanelDiff, revisionUri } from "./revisionContent";
 
 const kOperationText: Record<OperationKind, string> = {
@@ -148,6 +149,8 @@ export interface ActionHost {
     showConflicts(): void;
     /** 跨工作区保存的扩展状态 */
     readonly globalState: vscode.Memento;
+    /** 打开仿 WebStorm 的合并窗口 */
+    openMergeTool(request: MergeToolRequest): Promise<void>;
 }
 
 export class Actions {
@@ -215,18 +218,18 @@ export class Actions {
 
     /**
      * 切换分支 / 提交。本地改动会被覆盖而失败时，询问是否先 Stash（含未跟踪文件）再切换，
-     * 切换成功后再询问是否把改动恢复到新分支。
+     * 切换成功后再询问是否把改动恢复到新分支。返回是否已切换（与是否恢复改动无关）。
      */
-    private async checkout(root: string, title: string, args: string[]): Promise<void> {
+    private async checkout(root: string, title: string, args: string[]): Promise<boolean> {
         try {
             await this.exec(root, title, args);
             this.host.refresh();
-            return;
+            return true;
         } catch (e) {
             if (!kOverwriteError.test(errorText(e))) {
                 await this.showFailure(root, title, e);
                 this.host.refresh();
-                return;
+                return false;
             }
         }
         const stashIt = "Stash 后切换";
@@ -236,7 +239,7 @@ export class Actions {
             stashIt
         );
         if (pick !== stashIt) {
-            return;
+            return false;
         }
         const stashed = await this.run(
             root,
@@ -246,12 +249,12 @@ export class Actions {
         );
         if (!stashed) {
             this.host.refresh();
-            return;
+            return false;
         }
         const stashHash = (await this.git.exec(root, ["rev-parse", "stash@{0}"])).trim();
         if (!(await this.run(root, title, args))) {
             void vscode.window.showWarningMessage("切换失败，改动保存在 stash@{0}，可在 Git 面板左侧的 Stash 中恢复。");
-            return;
+            return false;
         }
         const restore = "恢复改动";
         const again = await vscode.window.showInformationMessage(
@@ -260,14 +263,15 @@ export class Actions {
             restore
         );
         if (again !== restore) {
-            return;
+            return true;
         }
         const top = (await this.git.exec(root, ["rev-parse", "stash@{0}"]).catch(() => "")).trim();
         if (top !== stashHash) {
             void vscode.window.showWarningMessage("Stash 列表已变化，请在 Git 面板左侧的 Stash 中手动恢复。");
-            return;
+            return true;
         }
         await this.run(root, "恢复改动（stash pop）", ["stash", "pop", "stash@{0}"]);
+        return true;
     }
 
     private async confirm(message: string, action: string, detail?: string): Promise<boolean> {
@@ -330,7 +334,8 @@ export class Actions {
 
     // ---------------------------------------------------------------- 分支
 
-    async branchAction(action: BranchAction, ref: string, remote: boolean): Promise<void> {
+    /** followCheckout：checkout 成功后把提交列表过滤为切换到的分支（分支行悬停的 Checkout 图标） */
+    async branchAction(action: BranchAction, ref: string, remote: boolean, followCheckout = false): Promise<void> {
         const root = this.requireRoot();
         if (!root) {
             return;
@@ -344,8 +349,13 @@ export class Actions {
                 return;
 
             case "checkout": {
+                const follow = (switched: boolean, branch: string) => {
+                    if (switched && followCheckout) {
+                        this.host.filterLog([branch]);
+                    }
+                };
                 if (!remote) {
-                    await this.checkout(root, `Checkout ${ref}`, ["checkout", ref]);
+                    follow(await this.checkout(root, `Checkout ${ref}`, ["checkout", ref]), ref);
                     return;
                 }
                 // 远程分支：已有同名本地分支就切过去，否则建跟踪分支
@@ -360,17 +370,11 @@ export class Actions {
                             : `它没有跟踪 ${ref}（当前上游：${local.upstream ?? "无"}）。`
                     );
                     if (ok) {
-                        await this.checkout(root, `Checkout ${localName}`, ["checkout", localName]);
+                        follow(await this.checkout(root, `Checkout ${localName}`, ["checkout", localName]), localName);
                     }
                     return;
                 }
-                await this.checkout(root, `Checkout ${ref}`, [
-                    "checkout",
-                    "-b",
-                    localName,
-                    "--track",
-                    ref,
-                ]);
+                follow(await this.checkout(root, `Checkout ${ref}`, ["checkout", "-b", localName, "--track", ref]), localName);
                 return;
             }
 
@@ -1314,7 +1318,7 @@ export class Actions {
     // ---------------------------------------------------------------- 冲突解决
 
     /**
-     * 打开冲突文件：双方都有内容的文本文件用内置合并编辑器（三列：左 mine / 中 结果 / 右 theirs），
+     * 打开冲突文件：双方都有内容的文本文件用仿 WebStorm 的合并窗口（左 mine / 中 结果 / 右 theirs），
      * 删除类冲突、二进制文件等不能三栏合并的，改为选择整个文件用哪一边。
      */
     async openConflict(file: string): Promise<void> {
@@ -1325,7 +1329,6 @@ export class Actions {
         const [op, conflicts] = await Promise.all([this.git.getOperation(root), this.git.getConflicts(root)]);
         const kind = conflicts.get(file);
         if (!kind) {
-            // 已经解决了：按普通文件打开
             void vscode.window.showInformationMessage(`${file} 的冲突已解决。`);
             this.host.refresh();
             return;
@@ -1336,7 +1339,19 @@ export class Actions {
             await this.pickConflictSide(root, op, file, kind);
             return;
         }
+        await this.host.openMergeTool({
+            root,
+            file,
+            mineStage: kConflictSides[op?.kind ?? "merge"].mineStage,
+            labels: await this.conflictLabels(root, op),
+            noBase: kind === "bothAdded",
+        });
+    }
 
+    /** 用 VS Code 内置合并编辑器打开冲突文件（合并窗口里「在内置合并编辑器中打开」） */
+    async openBuiltinMerge(root: string, file: string): Promise<void> {
+        const op = await this.git.getOperation(root);
+        const uri = vscode.Uri.file(path.join(root, file));
         const sides = kConflictSides[op?.kind ?? "merge"];
         const labels = await this.conflictLabels(root, op);
         // 内置 Git 扩展管理的仓库用它的 git: 地址，合并编辑器才会出现「完成合并」按钮（完成后自动 git add）
@@ -1459,8 +1474,8 @@ export class Actions {
      * 整个文件用某一边的版本并标记已解决：该边有文件时 checkout --ours/--theirs 再 add，没有时 git rm。
      * 多个文件时先确认；工作区里对这些文件的手动修改会被覆盖。
      */
-    async resolveConflicts(files: string[], side: ConflictSide): Promise<void> {
-        const root = this.requireRoot();
+    async resolveConflicts(files: string[], side: ConflictSide, inRoot?: string): Promise<void> {
+        const root = inRoot ?? this.requireRoot();
         if (!root) {
             return;
         }
