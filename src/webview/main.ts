@@ -337,11 +337,12 @@ function buildShell(): void {
             reloadLog(true);
         });
     }
-    $("f-clear").addEventListener("click", () => {
-        filter = emptyFilter();
-        syncFilterInputs();
-        renderBranches();
-        reloadLog(true);
+    $("f-clear").addEventListener("click", clearFilters);
+    // 列表为空时提示里的「清除全部过滤」
+    $("log-empty").addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).closest("[data-clear-filter]")) {
+            clearFilters();
+        }
     });
     $("f-history").addEventListener("click", (e) => {
         if ((e.target as HTMLElement).classList.contains("chip-x")) {
@@ -638,6 +639,43 @@ function setBranchFilter(branches: string[]): void {
     reloadLog(true);
 }
 
+/** 清除全部过滤条件（工具栏「清除」、列表为空时的「清除全部过滤」） */
+function clearFilters(): void {
+    filter = emptyFilter();
+    syncFilterInputs();
+    renderBranches();
+    reloadLog(true);
+}
+
+/** 当前生效的过滤条件，用于列表为空时提示是哪些条件挡住了提交 */
+function activeFilterLabels(): string[] {
+    const labels: string[] = [];
+    if (historyPath()) {
+        labels.push(`历史 ${historyPath()}`);
+    }
+    if (filter.branches.length) {
+        const track = trackFilterInfo();
+        const range = filter.branches.length === 1 ? filter.branches[0] : "";
+        labels.push(
+            track
+                ? `${track.kind === "push" ? "待推送" : "待拉取"} ${track.branch}`
+                : range.includes("...")
+                  ? `比较提交 ${range.split("...").reverse().join(" ⇄ ")}`
+                  : `分支 ${filter.branches.join(", ")}`
+        );
+    }
+    if (filter.text.trim()) {
+        labels.push(`提交信息「${filter.text.trim()}」`);
+    }
+    if (filter.author.trim()) {
+        labels.push(`作者 ${filter.author.trim()}`);
+    }
+    if (filter.since || filter.until) {
+        labels.push(`日期 ${filter.since || "…"} ~ ${filter.until || "…"}`);
+    }
+    return labels;
+}
+
 /** 提交列表只显示本地分支待推送（push）/ 待拉取（pull）的提交；再点一次同一个数字取消 */
 function showTrackCommits(branch: string, kind: "push" | "pull"): void {
     const upstream = refs?.local.find((b) => b.name === branch)?.upstream;
@@ -645,7 +683,16 @@ function showTrackCommits(branch: string, kind: "push" | "pull"): void {
         return;
     }
     const range = kind === "push" ? `${upstream}..${branch}` : `${branch}..${upstream}`;
-    setBranchFilter(filter.branches.length === 1 && filter.branches[0] === range ? [] : [range]);
+    const turnOff = filter.branches.length === 1 && filter.branches[0] === range;
+    const path = historyPath();
+    if (!turnOff && path) {
+        // 看待推送 / 待拉取要看全部提交：退出单文件历史，否则路径过滤会挡掉不涉及该文件的提交，数字和列表对不上
+        filter.path = "";
+        filter.follow = false;
+        syncFilterInputs();
+        toast(`已退出 ${path} 的历史，显示全部${kind === "push" ? "待推送" : "待拉取"}提交`);
+    }
+    setBranchFilter(turnOff ? [] : [range]);
 }
 
 /** 当前分支过滤正好是某个本地分支与其上游之间的范围时，返回待推送 / 待拉取信息 */
@@ -1262,7 +1309,12 @@ function renderRows(): void {
         empty.textContent = "没有检测到 Git 仓库。打开某个仓库里的文件，或在资源管理器里右键项目文件夹 →「查看此项目的 Git 日志」。";
         empty.classList.remove("hidden");
     } else if (!loading && commits.length === 0) {
-        empty.textContent = "没有匹配的提交。";
+        const active = activeFilterLabels();
+        empty.innerHTML = active.length
+            ? `<div>没有匹配的提交。</div>` +
+              `<div class="empty-filters">当前过滤：${esc(active.join("、"))}</div>` +
+              `<a data-clear-filter>清除全部过滤</a>`
+            : "没有匹配的提交。";
         empty.classList.remove("hidden");
     } else {
         empty.classList.add("hidden");

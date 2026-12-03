@@ -835,6 +835,18 @@ button:hover {
     text-align: center;
     color: var(--dim);
     pointer-events: none;
+    flex-direction: column;
+    gap: 6px;
+}
+
+/* 列表为空时提示当前过滤条件；整个提示层不拦截鼠标，只有「清除全部过滤」可点 */
+.empty-filters {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+.empty a {
+    pointer-events: auto;
 }
 
 /* ---------------------------------------------------------------- 详情 */
