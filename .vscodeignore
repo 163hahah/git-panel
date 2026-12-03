@@ -2,6 +2,8 @@ src/**
 tsconfig*.json
 **/*.map
 test/**
+# 单元测试的编译产物（npm test 生成），不进扩展包
+out/test/**
 *.vsix
 # 运行时依赖（vscode-textmate、vscode-oniguruma）由 vsce 按 dependencies 打包，devDependencies 不会进包；
 # 依赖里只需要 release 下的运行时文件

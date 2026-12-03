@@ -195,6 +195,10 @@
         "key": "alt+9"
       },
       {
+        "command": "gitPanel.toggleHistory",
+        "key": "alt+h"
+      },
+      {
         "command": "gitPanel.openWorkingFile",
         "key": "f4",
         "when": "resourceScheme == gitpanel-rev"
@@ -235,7 +239,8 @@
   "scripts": {
     "compile": "tsc -p tsconfig.ext.json && tsc -p tsconfig.web.json",
     "watch": "tsc -p tsconfig.ext.json -w",
-    "package": "npm run compile && vsce package -o git-panel.vsix"
+    "package": "npm run compile && vsce package -o git-panel.vsix",
+    "test": "tsc -p tsconfig.test.json && node --test \"out/test/test/**/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^20.14.10",
