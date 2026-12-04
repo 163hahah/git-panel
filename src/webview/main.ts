@@ -2213,7 +2213,7 @@ function renderDetails(): void {
     const stagedCount = d.files.filter((f) => f.staged === "full").length;
     const header =
         d.to === kWorkingTree
-            ? `未提交的改动，${changedCount} 个文件${stagedCount ? ` · <span class="staged-text">已暂存 ${stagedCount}</span>` : ""}${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}<span class="dim">（对比 HEAD）</span>`
+            ? `未提交的改动，${changedCount} 个文件${stagedCount ? ` · <span class="staged-text">已暂存 ${stagedCount}</span>` : ""}${unresolved.length ? `，<span class="conflict-text">${unresolved.length} 个冲突待解决</span>` : ""}`
             : stash
               ? `${esc(stash.ref)}：${d.files.length} 个文件<span class="dim">（对比创建时的提交）</span>`
               : d.compare

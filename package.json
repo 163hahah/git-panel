@@ -108,6 +108,11 @@
         "category": "Git Panel"
       },
       {
+        "command": "gitPanel.switchRepo",
+        "title": "切换 Git 项目…",
+        "category": "Git Panel"
+      },
+      {
         "command": "gitPanel.refresh",
         "title": "刷新",
         "category": "Git Panel"

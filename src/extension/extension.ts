@@ -24,8 +24,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const git = new Git(gitApi.git.path || "git");
     const tracker = new RepoTracker(gitApi, git, context.workspaceState);
 
-    // 状态栏：当前仓库的分支，点击打开分支弹窗（仿 WebStorm 右下角）
-    const statusBar = vscode.window.createStatusBarItem("gitPanel.branch", vscode.StatusBarAlignment.Left, 99);
+    // 状态栏：拆成相邻两项，「Git: 项目名」点击切换 Git 项目，「› 分支」点击打开分支弹窗（仿 WebStorm 右下角）
+    // 两项优先级紧挨且略高于 99：其他扩展常用整数优先级（如 99），夹在两项之间会把项目名和分支名隔开
+    const repoItem = vscode.window.createStatusBarItem("gitPanel.repo", vscode.StatusBarAlignment.Left, 99.0002);
+    repoItem.name = "Git Panel 项目";
+    repoItem.command = "gitPanel.switchRepo";
+    const statusBar = vscode.window.createStatusBarItem("gitPanel.branch", vscode.StatusBarAlignment.Left, 99.0001);
     statusBar.name = "Git Panel 分支";
     statusBar.command = "gitPanel.branches";
     // 状态栏：历史图标，点击显示当前文件的历史（无打开文件时为整个仓库），再点收起
@@ -58,6 +62,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
         }
         if (!enabled || !info || !refs) {
+            repoItem.hide();
             statusBar.hide();
             return;
         }
@@ -68,16 +73,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const name = refs.headBranch ?? (refs.head ? refs.head.slice(0, 8) : "空仓库");
         const op = refs.operation;
         // 与内置 Git 的「$(repo) 仓库 $(git-branch) 分支」区分：换用源代码管理图标并加「Git:」前缀
-        statusBar.text =
-            `${op ? "$(warning)" : tracker.pinned ? "$(pinned)" : "$(source-control)"} Git: ${info.name} › ${name}${sync ? " " + sync : ""}` +
-            (op ? ` · ${describeOperation(op)}` : "");
+        repoItem.text = `${op ? "$(warning)" : tracker.pinned ? "$(pinned)" : "$(source-control)"} Git: ${info.name}`;
+        repoItem.tooltip =
+            `Git Panel\n${info.root}\n点击：切换 Git 项目` + (tracker.pinned ? "\n已锁定当前仓库，不随编辑器切换" : "");
+        statusBar.text = `› ${name}${sync ? " " + sync : ""}` + (op ? ` · ${describeOperation(op)}` : "");
         statusBar.tooltip =
             `Git Panel\n${info.root}\n分支：${name}${sync ? `（${sync}）` : ""}` +
-            (op ? `\n${describeOperation(op)}${op.detail ? `：${op.detail}` : ""}\n点击：继续 / 中止` : "\n点击：分支与操作") +
-            (tracker.pinned ? "\n已锁定当前仓库，不随编辑器切换" : "");
+            (op ? `\n${describeOperation(op)}${op.detail ? `：${op.detail}` : ""}\n点击：继续 / 中止` : "\n点击：分支与操作");
         // 扩展只能用错误/警告两种底色；锁定或有进行中的操作时用警告底色提醒，平时保持默认
-        statusBar.backgroundColor =
-            tracker.pinned || op ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
+        const background = tracker.pinned || op ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
+        repoItem.backgroundColor = background;
+        statusBar.backgroundColor = background;
+        repoItem.show();
         statusBar.show();
     };
 
@@ -211,10 +218,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await actions.compareFileWithBranch(root, relative);
     };
 
+    /** 状态栏「Git: 项目名」：列出已知的 Git 项目，选中后切换（锁定状态下也生效，属于手动切换） */
+    const switchRepo = async () => {
+        const repos = tracker.list;
+        if (repos.length === 0) {
+            void vscode.window.showInformationMessage("没有可用的 Git 仓库。");
+            return;
+        }
+        const cur = tracker.currentInfo()?.root;
+        const picked = await vscode.window.showQuickPick(
+            repos.map((r) => ({
+                label: `${r.root === cur ? "$(check)" : "$(repo)"} ${r.name}`,
+                description: r.root === cur ? "当前" : undefined,
+                detail: r.root,
+                root: r.root,
+            })),
+            { placeHolder: "切换 Git 项目", matchOnDetail: true }
+        );
+        if (picked && picked.root !== cur) {
+            tracker.select(picked.root);
+        }
+    };
+
     context.subscriptions.push(
         tracker,
         provider,
         mergeTool,
+        repoItem,
         statusBar,
         historyItem,
         compareItem,
@@ -234,6 +264,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand("gitPanel.continueOperation", () => actions.operationAction("continue")),
         vscode.commands.registerCommand("gitPanel.abortOperation", () => actions.operationAction("abort")),
         vscode.commands.registerCommand("gitPanel.branches", () => actions.showBranchesPopup()),
+        vscode.commands.registerCommand("gitPanel.switchRepo", switchRepo),
         vscode.commands.registerCommand("gitPanel.refresh", () => provider.refresh()),
         vscode.commands.registerCommand("gitPanel.openWorkingFile", openWorkingFile),
         vscode.commands.registerCommand("gitPanel.compareWithBranch", compareWithBranch),
