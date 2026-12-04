@@ -863,19 +863,20 @@ button:hover {
 
 .files-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 4px 8px;
     padding: 4px 8px;
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
-    white-space: nowrap;
 }
 
 .files-title {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* 改动文件显示方式：树形 / 平铺 */
@@ -1103,19 +1104,29 @@ button:hover {
     height: 14px;
 }
 
-/* 未提交的改动：标题栏里固定显示的批量操作按钮（暂存 / 取消暂存 / Stash / 回滚），没勾选文件时置灰 */
+/* 未提交的改动：标题栏下方的独立批量操作栏（暂存 / 取消暂存 / Stash / 回滚 + 提交），窄栏下自动换行不挤占标题 */
+.pick-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
 .pick-acts {
     display: inline-flex;
-    flex-shrink: 0;
+    flex-wrap: wrap;
     gap: 4px;
 }
 
-.pick-acts .text-btn {
-    height: auto;
-    padding: 0 6px;
+.pick-bar .text-btn {
+    height: 20px;
+    padding: 0 7px;
     border-color: var(--border);
     font-size: 0.9em;
-    line-height: inherit;
+    line-height: 18px;
 }
 
 .pick-acts .text-btn:disabled {
@@ -1124,14 +1135,14 @@ button:hover {
     background: none;
 }
 
-/* 未提交的改动：文件列表标题栏的「提交…」，与旁边的树形 / 平铺切换同高 */
+/* 未提交的改动：「提交…」按钮靠右，勾选文件后高亮为主按钮 */
 .files-commit {
     flex-shrink: 0;
-    height: auto;
-    padding: 0 6px;
-    border-color: var(--border);
-    font-size: 0.9em;
-    line-height: inherit;
+    margin-left: auto;
+}
+
+.files-commit.primary {
+    border-color: var(--vscode-button-background);
 }
 
 /* 「显示历史」时与该路径相关的文件 */

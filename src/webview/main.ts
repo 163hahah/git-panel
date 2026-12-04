@@ -478,11 +478,12 @@ function applyInfoHeight(): void {
     info.style.height = clampInfoHeight(ui.infoHeight) + "px";
 }
 
-/** 上下都至少留 60px：文件列表（含标题栏）和提交信息都不会被拖没 */
+/** 上下都至少留 60px：文件列表（含标题栏与操作栏）和提交信息都不会被拖没 */
 function clampInfoHeight(h: number): number {
     const details = $("details");
     const header = details.querySelector<HTMLElement>(".files-header")?.offsetHeight ?? 0;
-    const max = Math.max(60, details.clientHeight - header - 60);
+    const pickBar = details.querySelector<HTMLElement>(".pick-bar")?.offsetHeight ?? 0;
+    const max = Math.max(60, details.clientHeight - header - pickBar - 60);
     return Math.round(Math.max(60, Math.min(max, h)));
 }
 
@@ -2312,16 +2313,19 @@ function renderDetails(): void {
     }
 
     const checkable = d.to === kWorkingTree ? checkableFiles(d) : [];
+    const showPickBar = d.to === kWorkingTree && d.files.length > 0;
     el.innerHTML = `
 <div class="files-header">` +
         (checkable.length ? checkHtml(checkState(checkable), "data-check-all", "全选 / 取消全选") : "") +
         `<span class="files-title">${filesHeader}</span>` +
-        (d.to === kWorkingTree ? pickActsHtml() + `<button class="text-btn files-commit" data-commit-files></button>` : "") +
         (d.compare?.mergeBase ? compareModeTabs(d.compare) : "") +
         `<span class="files-mode" title="改动文件的显示方式">` +
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
-        `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>
-<div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
+        `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>` +
+        (showPickBar
+            ? `<div class="pick-bar">${pickActsHtml()}<button class="text-btn files-commit" data-commit-files></button></div>`
+            : "") +
+        `<div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
 ${info ? `<div class="info-splitter" title="拖动调整高度，双击恢复默认"></div>` : ""}
 ${info}`;
     updateCommitButton();
@@ -2371,9 +2375,9 @@ function updateCommitButton(): void {
     if (!btn) {
         return;
     }
-    // 按钮文字固定为「提交…」，不随勾选数变长挤占标题；勾选数放在悬停提示里
-    const n = pickedFiles.size;
-    btn.textContent = "提交…";
+    const n = pickedTargets().length;
+    btn.textContent = n ? `提交 (${n})…` : "提交…";
+    btn.classList.toggle("primary", n > 0);
     btn.title = n
         ? `暂存勾选的 ${n} 个文件，然后在源代码管理里填写提交信息`
         : "打开源代码管理填写提交信息；勾选文件后，可只暂存并提交这些文件";
