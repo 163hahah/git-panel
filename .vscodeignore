@@ -13,7 +13,6 @@ node_modules/**/*.md
 node_modules/**/*.d.ts
 .vscode/**
 .gitignore
-media/screenshots/**
 # AI 助手说明与开发工具配置 / 缓存，不进扩展包
 AGENTS.md
 CLAUDE.md

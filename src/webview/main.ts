@@ -360,10 +360,10 @@ function buildShell(): void {
         const el = e.target as HTMLElement;
         if (el.classList.contains("chip-x")) {
             setBranchFilter([]);
-        } else if (el.dataset.chipAct === "push" && e.detail <= 1) {
+        } else if ((el.dataset.chipAct === "push" || el.dataset.chipAct === "pull") && e.detail <= 1) {
             const track = trackFilterInfo();
             if (track) {
-                post({ type: "branchAction", action: "push", ref: track.branch, remote: false });
+                post({ type: "branchAction", action: el.dataset.chipAct, ref: track.branch, remote: false });
             }
         }
     });
@@ -580,7 +580,11 @@ function renderBranchChip(): void {
         const push = track.kind === "push";
         chip.innerHTML =
             `<span class="chip-text">${push ? "待推送" : "待拉取"}：${esc(track.branch)}（${track.count}）</span>` +
-            (push && track.count > 0 ? `<span class="chip-act" data-chip-act="push" title="Push ${esc(track.branch)}">Push</span>` : "") +
+            (track.count > 0
+                ? push
+                    ? `<span class="chip-act" data-chip-act="push" title="Push ${esc(track.branch)}">Push</span>`
+                    : `<span class="chip-act" data-chip-act="pull" title="${esc(pullChipTitle(track.branch))}">Pull</span>`
+                : "") +
             `<span class="chip-x" title="清除分支过滤">×</span>`;
         chip.title = `${push ? "本地有、上游还没有的提交" : "上游有、本地还没有的提交"}\n${filter.branches[0]}`;
     } else if (filter.branches.length === 1 && filter.branches[0].includes("...")) {
@@ -592,6 +596,13 @@ function renderBranchChip(): void {
         chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span><span class="chip-x" title="清除分支过滤">×</span>`;
         chip.title = filter.branches.join("\n");
     }
+}
+
+/** 待拉取标签上 Pull 按钮的提示：当前分支走 git pull，其他分支只快进、不动工作区 */
+function pullChipTitle(branch: string): string {
+    return branch === refs?.headBranch
+        ? `Pull ${branch}：拉取并合并上游`
+        : `更新 ${branch}：快进到上游，不切换分支、不动工作区（本地也有未推送的提交时会失败，需切到该分支再 Pull）`;
 }
 
 function renderHistoryChip(): void {
@@ -680,23 +691,28 @@ function activeFilterLabels(): string[] {
     return labels;
 }
 
-/** 提交列表只显示本地分支待推送（push）/ 待拉取（pull）的提交；再点一次同一个数字取消 */
+/**
+ * 提交列表只显示本地分支待推送（push）/ 待拉取（pull）的提交。
+ * 再点同一个数字保持不变（和点分支一致，不切回「全部」）；退出点过滤条件上的 ×
+ */
 function showTrackCommits(branch: string, kind: "push" | "pull"): void {
     const upstream = refs?.local.find((b) => b.name === branch)?.upstream;
     if (!upstream) {
         return;
     }
     const range = kind === "push" ? `${upstream}..${branch}` : `${branch}..${upstream}`;
-    const turnOff = filter.branches.length === 1 && filter.branches[0] === range;
+    if (filter.branches.length === 1 && filter.branches[0] === range) {
+        return;
+    }
     const path = historyPath();
-    if (!turnOff && path) {
+    if (path) {
         // 看待推送 / 待拉取要看全部提交：退出单文件历史，否则路径过滤会挡掉不涉及该文件的提交，数字和列表对不上
         filter.path = "";
         filter.follow = false;
         syncFilterInputs();
         toast(`已退出 ${path} 的历史，显示全部${kind === "push" ? "待推送" : "待拉取"}提交`);
     }
-    setBranchFilter(turnOff ? [] : [range]);
+    setBranchFilter([range]);
 }
 
 /** 当前分支过滤正好是某个本地分支与其上游之间的范围时，返回待推送 / 待拉取信息 */
@@ -1058,8 +1074,9 @@ function onBranchClick(e: MouseEvent): void {
             set.add(ref);
         }
         setBranchFilter([...set]);
-    } else {
-        setBranchFilter(filter.branches.length === 1 && filter.branches[0] === ref ? [] : [ref]);
+    } else if (!(filter.branches.length === 1 && filter.branches[0] === ref)) {
+        // 再点已选中的分支保持不变（不再切回「全部」，也不重新加载）；回到全部点「全部分支」或过滤条件上的 ×
+        setBranchFilter([ref]);
     }
 }
 
@@ -2928,6 +2945,11 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
                     renderBranchChip();
                 }
             }
+            // 正在看待推送 / 待拉取，Push / Pull 后数量变成 0：切到该分支的全部提交，不停在空列表上
+            const doneTrack = trackFilterInfo();
+            if (doneTrack && doneTrack.count === 0) {
+                filter.branches = [doneTrack.branch];
+            }
             const cmp = parseBranchCompareKey(selected[0] ?? "");
             const refExists = (n: string) => n === "HEAD" || refs!.local.some((b) => b.name === n) || refs!.remote.some((b) => b.name === n);
             if ((selectedStash && !findStash(selectedStash)) || (cmp && !(refExists(cmp.ref) && refExists(cmp.base)))) {
@@ -2946,7 +2968,7 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             renderBranches();
             renderBanner();
             renderToolbar();
-            reloadLog(false);
+            reloadLog(doneTrack?.count === 0);
             return;
         case "log":
             onLog(m);

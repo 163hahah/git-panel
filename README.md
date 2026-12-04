@@ -2,9 +2,9 @@
 
 把 WebStorm 的 Git Log 窗口搬进 VS Code 底部面板：左侧分支树、中间提交图、右侧提交详情。按 `Alt+9` 打开。
 
-![文件历史与内嵌对比](media/screenshots/history-diff.png)
+![文件历史与内嵌对比](https://raw.githubusercontent.com/163hahah/git-workbench/main/media/screenshots/history-diff.png)
 
-![提交右键菜单](media/screenshots/commit-menu.png)
+![提交右键菜单](https://raw.githubusercontent.com/163hahah/git-workbench/main/media/screenshots/commit-menu.png)
 
 ## 打开方式
 
