@@ -188,15 +188,10 @@ export class MergeTool implements vscode.Disposable {
     /** 结果写回工作区文件（走编辑器文档，编码和换行符沿用文件原来的），保存后 git add */
     private async apply(session: Session, lines: string[], unresolved: number): Promise<void> {
         const { root, file } = session.request;
+        // 兜底：webview 已经拦住了没处理完的情况。没处理的地方会保留 base 内容、两边改动都丢，所以不允许带着它标记为已解决
         if (unresolved > 0) {
-            const ok = await vscode.window.showWarningMessage(
-                `还有 ${unresolved} 处改动没有处理，仍然保存并标记为已解决？`,
-                { modal: true, detail: "没处理的地方在结果里保留共同祖先（base）的内容，两边在那里的改动都不会进去。" },
-                "仍然应用"
-            );
-            if (!ok) {
-                return;
-            }
+            void vscode.window.showWarningMessage(`还有 ${unresolved} 处改动没有处理，全部处理完才能应用。`);
+            return;
         }
         this.post(session, { type: "busy", busy: true });
         const uri = vscode.Uri.file(path.join(root, file));

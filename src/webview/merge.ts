@@ -165,6 +165,11 @@ function isResolved(i: number): boolean {
     return st.mine !== "pending" && st.theirs !== "pending";
 }
 
+/** 还没处理的改动块数（冲突 + 被撤回的不冲突改动）；大于 0 时不允许应用 */
+function unresolvedCount(): number {
+    return data ? data.chunks.filter((c, i) => !isResolved(i)).length : 0;
+}
+
 /** 某一边在这个改动块里的颜色类别 */
 function sideKind(c: MergeChunk, side: ConflictSide): "same" | "conflict" | "inserted" | "deleted" | "modified" {
     if ((side === "mine" && c.kind === "theirs") || (side === "theirs" && c.kind === "mine")) {
@@ -498,20 +503,30 @@ function equalRows(out: string[], b0: number, m0: number, t0: number, r0: number
     rows(0, len);
 }
 
-/** 栏间按钮图标：16×16 线条 SVG，颜色跟随 currentColor */
-const kSvg = (body: string) =>
-    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
-const kIgnoreIcon = kSvg(`<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>`);
+/** 栏间与工具栏图标：16×16 线条 SVG，颜色跟随 currentColor */
+const kSvg = (body: string, strokeWidth = 1.6) =>
+    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const kIgnoreIcon = kSvg(`<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>`, 1.8);
+const kMergeIcons = {
+    prev: kSvg(`<path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7"/>`, 1.4),
+    next: kSvg(`<path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/>`, 1.4),
+    undo: kSvg(`<path d="M4 6h6a3.5 3.5 0 0 1 0 7H6"/><path d="M6.3 3.7 4 6l2.3 2.3"/>`, 1.4),
+    redo: kSvg(`<path d="M12 6H6a3.5 3.5 0 0 0 0 7h4"/><path d="M9.7 3.7 12 6 9.7 8.3"/>`, 1.4),
+    reset: kSvg(`<path d="M3 7.5a5 5 0 1 1 1.4 4.1"/><path d="M3 3.8v3.7h3.7"/>`, 1.4),
+    edit: kSvg(`<path d="M10.8 2.8 13.2 5.2 6 12.4l-3.2.8.8-3.2z"/>`, 1.4),
+    check: kSvg(`<path d="M3.5 8.5 6.5 11.5 12.5 4.8"/>`, 1.6),
+    ignore: kSvg(`<path d="M4.5 8h7"/>`, 1.6),
+};
 
 /** 接受按钮：左边指向右（»）、右边指向左（«）；追加时单箭头 + 加号 */
 function gutterIcon(side: ConflictSide, append: boolean): string {
     const right = side === "mine";
     if (append) {
         return right
-            ? kSvg(`<path d="M2 5.5h4M4 3.5v4M8.5 4l4 4-4 4"/>`)
-            : kSvg(`<path d="M10 5.5h4M12 3.5v4M7.5 4l-4 4 4 4"/>`);
+            ? kSvg(`<path d="M2 5.5h4M4 3.5v4M8.5 4l4 4-4 4"/>`, 1.8)
+            : kSvg(`<path d="M10 5.5h4M12 3.5v4M7.5 4l-4 4 4 4"/>`, 1.8);
     }
-    return right ? kSvg(`<path d="M3 4l4 4-4 4M8.5 4l4 4-4 4"/>`) : kSvg(`<path d="M13 4l-4 4 4 4M7.5 4l-4 4 4 4"/>`);
+    return right ? kSvg(`<path d="M3 4l4 4-4 4M8.5 4l4 4-4 4"/>`, 1.8) : kSvg(`<path d="M13 4l-4 4 4 4M7.5 4l-4 4 4 4"/>`, 1.8);
 }
 
 /** 一个改动块：左栏、左间隔（✕ »）、结果、右间隔（« ✕）、右栏。返回结果栏的行数 */
@@ -561,9 +576,9 @@ function chunkRow(out: string[], i: number, r0: number): number {
             // 接受按钮紧挨结果栏：左缝隙「✕ »」，右缝隙「« ✕」
             h = side === "mine" ? ignore + apply : apply + ignore;
         } else if (state === "applied") {
-            h = `<span class="gs" title="已应用${where}的改动">✓</span>`;
+            h = `<span class="gs" title="已应用${where}的改动">${kMergeIcons.check}</span>`;
         } else if (state === "ignored") {
-            h = `<span class="gs" title="已忽略${where}的改动">–</span>`;
+            h = `<span class="gs" title="已忽略${where}的改动">${kMergeIcons.ignore}</span>`;
         }
         const cls = ["gut", "chunk", kind === "same" ? "" : `k-${kind}`, state !== "pending" || resolved ? "done" : ""];
         return `<div class="${cls.filter(Boolean).join(" ")}" data-chunk="${i}">${h}</div>`;
@@ -585,8 +600,8 @@ function chunkRow(out: string[], i: number, r0: number): number {
         editing === i
             ? ""
             : `<span class="rtag">${esc(resultTag(i))}` +
-              `<a data-act="edit" data-chunk="${i}" title="编辑这一块（也可以双击）">✎</a>` +
-              `<a data-act="reset" data-chunk="${i}" title="重置这一块，回到未处理">↺</a></span>`;
+              `<a data-act="edit" data-chunk="${i}" title="编辑这一块（也可以双击）">${kMergeIcons.edit}</a>` +
+              `<a data-act="reset" data-chunk="${i}" title="重置这一块，回到未处理">${kMergeIcons.reset}</a></span>`;
     const cls = [
         "cell",
         "c1",
@@ -663,7 +678,41 @@ function render(): void {
     document.getElementById("m-status")!.innerHTML = statusHtml();
     document.querySelector<HTMLButtonElement>('[data-act="undo"]')!.disabled = !undoStack.length;
     document.querySelector<HTMLButtonElement>('[data-act="redo"]')!.disabled = !redoStack.length;
+    updateApplyButton();
     updateHScroll(grid, digits);
+}
+
+/** 「应用」按钮：没处理完时降为次要样式、提示剩余数（仍可点，点了跳到没处理的地方）；处理完后隐藏提示 */
+function updateApplyButton(): void {
+    const left = unresolvedCount();
+    const btn = document.querySelector<HTMLButtonElement>('[data-act="apply"]:not([data-chunk])');
+    if (btn) {
+        btn.classList.toggle("primary", !left);
+        btn.classList.toggle("secondary", left > 0);
+        btn.title = left ? `还有 ${left} 处没处理，全部处理完才能应用` : "把结果写回文件并标记为已解决（git add）";
+    }
+    if (!left) {
+        document.getElementById("m-hint")?.classList.add("hidden");
+    }
+}
+
+/** 点「应用」但还有没处理的：跳到下一处没处理的改动块，闪一下，底部给出提示 */
+function blockApply(left: number): void {
+    const d = data!;
+    const pending = d.chunks.map((c, i) => i).filter((i) => !isResolved(i));
+    const target = pending.find((i) => i >= focused) ?? pending[0];
+    focus(target);
+    const el = document.getElementById(`chunk-${target}`);
+    if (el) {
+        el.classList.remove("flash");
+        void el.offsetWidth; // 重新触发动画
+        el.classList.add("flash");
+    }
+    const hint = document.getElementById("m-hint");
+    if (hint) {
+        hint.textContent = `还有 ${left} 处没处理，处理完才能应用（F7 跳到下一处）`;
+        hint.classList.remove("hidden");
+    }
 }
 
 /** 不换行时底部三条横向滚动条：宽度按各栏最长一行估算 */
@@ -700,12 +749,12 @@ function renderShell(): void {
     const d = data!;
     app.innerHTML =
         `<div class="tb">` +
-        `<button data-act="prev" title="上一处（Shift+F7）">↑</button>` +
-        `<button data-act="next" title="下一处（F7）">↓</button>` +
+        `<button class="tb-icon" data-act="prev" title="上一处（Shift+F7）">${kMergeIcons.prev}</button>` +
+        `<button class="tb-icon" data-act="next" title="下一处（F7）">${kMergeIcons.next}</button>` +
         `<span class="sep"></span>` +
-        `<button data-act="undo" title="撤销（Ctrl+Z）">↶ 撤销</button>` +
-        `<button data-act="redo" title="重做（Ctrl+Y）">↷ 重做</button>` +
-        `<button data-act="resetAll" title="回到刚打开时的状态（不冲突的改动已应用，冲突待处理）">全部重置</button>` +
+        `<button data-act="undo" title="撤销（Ctrl+Z）">${kMergeIcons.undo}<span>撤销</span></button>` +
+        `<button data-act="redo" title="重做（Ctrl+Y）">${kMergeIcons.redo}<span>重做</span></button>` +
+        `<button data-act="resetAll" title="回到刚打开时的状态（不冲突的改动已应用，冲突待处理）">${kMergeIcons.reset}<span>全部重置</span></button>` +
         `<span class="sep"></span>` +
         `<label><input type="checkbox" data-opt="fold"${ui.fold ? " checked" : ""}> 折叠未改动</label>` +
         `<label><input type="checkbox" data-opt="wrap"${ui.wrap ? " checked" : ""}> 换行</label>` +
@@ -731,6 +780,7 @@ function renderShell(): void {
         `<button data-act="acceptMine" class="secondary" title="整个文件用左边的版本（checkout）">全部用${esc(d.labels.mine.title)}</button>` +
         `<button data-act="acceptTheirs" class="secondary" title="整个文件用右边的版本（checkout）">全部用${esc(d.labels.theirs.title)}</button>` +
         `<span class="grow"></span>` +
+        `<span id="m-hint" class="hint hidden"></span>` +
         `<a data-act="openBuiltin" title="改用 VS Code 内置的合并编辑器（当前的选择不保留）">在内置合并编辑器中打开</a>` +
         `<button data-act="close" class="secondary">取消</button>` +
         `<button data-act="apply" class="primary" title="把结果写回文件并标记为已解决（git add）">应用</button>` +
@@ -827,8 +877,12 @@ app.addEventListener("click", (e) => {
                 applySide(i, side);
             } else {
                 commitEdit();
-                const d = data!;
-                post({ type: "apply", lines: resultAll(), unresolved: d.chunks.filter((c, k) => !isResolved(k)).length });
+                const left = unresolvedCount();
+                if (left) {
+                    blockApply(left);
+                } else {
+                    post({ type: "apply", lines: resultAll(), unresolved: 0 });
+                }
             }
             return;
         case "ignore":

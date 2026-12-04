@@ -7,6 +7,8 @@ import type {
     ExtensionMessage,
     FileDiff,
     Operation,
+    PathDir,
+    PathMatch,
     Refs,
     WebviewMessage,
 } from "../shared/protocol";
@@ -15,7 +17,14 @@ import type { Actions } from "./actions";
 import { GitError, type Git } from "./git";
 import { Highlighter } from "./highlighter";
 import { keyOf, type RepoTracker } from "./repoTracker";
-import { kRevisionScheme, openPanelDiff, revisionUri } from "./revisionContent";
+import { kRevisionScheme, openPanelDiff, revisionUri, workingUriOf } from "./revisionContent";
+
+/** 路径下拉用的索引：已跟踪文件、其中的目录、每个目录的下一层（"" 为根目录） */
+interface PathIndex {
+    files: string[];
+    dirs: string[];
+    children: Map<string, PathDir>;
+}
 
 /**
  * 底部面板里的 Log 视图（WebviewView）。
@@ -44,6 +53,8 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
     /** 面板当前显示的仓库和路径过滤（取自最近一次首页日志请求） */
     private shown?: { root: string; path: string };
     private readonly highlighter = new Highlighter();
+    /** 路径下拉用的已跟踪文件 / 目录列表和目录树；打开路径下拉时重新取 */
+    private readonly pathIndex = new Map<string, PathIndex>();
 
     constructor(
         private readonly extensionUri: vscode.Uri,
@@ -130,6 +141,9 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
      */
     async showHistory(root: string, path: string, follow: boolean): Promise<void> {
         const request = { root, path, follow };
+        if (path) {
+            this.rememberPath(root, path);
+        }
         if (this.view && this.ready) {
             this.post({ type: "showHistory", ...request });
         } else {
@@ -190,6 +204,149 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
     private favorites(root: string): string[] {
         return this.memento.get<string[]>(`gitPanel.favorites:${keyOf(root)}`, []);
+    }
+
+    /** 最近使用的路径过滤，按仓库分开存，新的在前，最多 8 个 */
+    private recentPaths(root: string): string[] {
+        return this.memento.get<string[]>(`gitPanel.recentPaths:${keyOf(root)}`, []);
+    }
+
+    private rememberPath(root: string, p: string): void {
+        const clean = p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+        if (!clean) {
+            return;
+        }
+        const next = [clean, ...this.recentPaths(root).filter((r) => r !== clean)].slice(0, 8);
+        void this.memento.update(`gitPanel.recentPaths:${keyOf(root)}`, next);
+    }
+
+    /** 当前编辑器里的文件（Git Panel 打开的 diff 按对应的工作区文件），相对 root；不在这个仓库里时返回 undefined */
+    private currentEditorPath(root: string): string | undefined {
+        const uri = vscode.window.activeTextEditor?.document.uri;
+        const file = uri?.scheme === "file" ? uri : uri?.scheme === kRevisionScheme ? workingUriOf(uri) : undefined;
+        if (!file || file.scheme !== "file") {
+            return undefined;
+        }
+        const rel = path.relative(root, file.fsPath);
+        return !rel || rel.startsWith("..") || path.isAbsolute(rel) ? undefined : rel.split(path.sep).join("/");
+    }
+
+    /** 重新取已跟踪文件，推出其中的所有目录，并按目录分好下一层（目录树按层取用） */
+    private async loadPathIndex(root: string): Promise<PathIndex> {
+        const out = await this.git.exec(root, ["ls-files", "-z"]);
+        // 冲突中的文件会按 stage 重复列出，去重
+        const files = [...new Set(out.split("\0").filter(Boolean))];
+        const tree = new Map<string, { dirs: Set<string>; files: string[] }>();
+        const node = (dir: string) => {
+            let n = tree.get(dir);
+            if (!n) {
+                n = { dirs: new Set(), files: [] };
+                tree.set(dir, n);
+            }
+            return n;
+        };
+        node("");
+        for (const f of files) {
+            let parent = "";
+            const parts = f.split("/");
+            for (const name of parts.slice(0, -1)) {
+                node(parent).dirs.add(name);
+                parent = parent ? `${parent}/${name}` : name;
+                node(parent);
+            }
+            node(parent).files.push(parts[parts.length - 1]);
+        }
+        const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+        const children = new Map<string, PathDir>();
+        for (const [dir, n] of tree) {
+            children.set(dir, { dirs: [...n.dirs].sort(byName), files: n.files.sort(byName) });
+        }
+        const index: PathIndex = { files, dirs: [...tree.keys()].filter(Boolean), children };
+        this.pathIndex.set(keyOf(root), index);
+        return index;
+    }
+
+    /** 取这些目录的下一层；不存在的目录给空 */
+    private pathTree(index: PathIndex, dirs: string[]): Record<string, PathDir> {
+        const out: Record<string, PathDir> = {};
+        for (const d of dirs) {
+            out[d] = index.children.get(d) ?? { dirs: [], files: [] };
+        }
+        return out;
+    }
+
+    /** 打开路径下拉：刷新文件列表，取根目录及定位路径各级上层目录的下一层，并标出最近使用的哪些是目录 */
+    private async pathOptions(root: string, reveal: string): Promise<void> {
+        const current = this.currentEditorPath(root);
+        let index: PathIndex;
+        try {
+            index = await this.loadPathIndex(root);
+        } catch (e) {
+            console.warn("[git-panel] 读取已跟踪文件失败", e);
+            index = { files: [], dirs: [], children: new Map([["", { dirs: [], files: [] }]]) };
+        }
+        const fileSet = new Set(index.files);
+        const recent = this.recentPaths(root).map((p) => ({ path: p, dir: !fileSet.has(p) }));
+        // 有路径过滤时定位到它，否则定位到当前编辑器的文件；不在已跟踪文件里的不定位
+        const target = [reveal.trim().replace(/\/+$/, ""), current ?? ""].find((p) => p && (fileSet.has(p) || index.children.has(p)));
+        const dirs = [""];
+        if (target) {
+            const parts = target.split("/");
+            for (let i = 1; i < parts.length; i++) {
+                dirs.push(parts.slice(0, i).join("/"));
+            }
+            if (index.children.has(target)) {
+                dirs.push(target);
+            }
+        }
+        this.post({ type: "pathOptions", root, current, recent, tree: this.pathTree(index, dirs), reveal: target });
+    }
+
+    /** 模糊查找：文件名 / 目录名命中优先，其次整条路径包含，最后按字符顺序出现（类似 Ctrl+P）；最多 50 条 */
+    private async searchPaths(root: string, query: string): Promise<PathMatch[]> {
+        const q = query.trim().toLowerCase().replace(/\\/g, "/").replace(/^\.?\/+/, "");
+        if (!q) {
+            return [];
+        }
+        const index = this.pathIndex.get(keyOf(root)) ?? (await this.loadPathIndex(root));
+        const scored: { m: PathMatch; score: number }[] = [];
+        const score = (p: string): number | undefined => {
+            const lp = p.toLowerCase();
+            const base = lp.slice(lp.lastIndexOf("/") + 1);
+            if (base === q || lp === q) {
+                return 0;
+            }
+            if (base.startsWith(q)) {
+                return 1;
+            }
+            if (base.includes(q)) {
+                return 2;
+            }
+            if (lp.startsWith(q)) {
+                return 3;
+            }
+            if (lp.includes(q)) {
+                return 4;
+            }
+            // 按顺序出现即可（s/pay → src/payment.ts）
+            let k = 0;
+            for (let i = 0; i < lp.length && k < q.length; i++) {
+                if (lp[i] === q[k]) {
+                    k++;
+                }
+            }
+            return k === q.length ? 5 : undefined;
+        };
+        for (const [list, dir] of [[index.dirs, true], [index.files, false]] as const) {
+            for (const p of list) {
+                const s = score(p);
+                if (s !== undefined) {
+                    scored.push({ m: { path: p, dir }, score: s });
+                }
+            }
+        }
+        scored.sort((a, b) => a.score - b.score || a.m.path.length - b.m.path.length || a.m.path.localeCompare(b.m.path));
+        return scored.slice(0, 50).map((s) => s.m);
     }
 
     private currentRoot(): string | undefined {
@@ -353,6 +510,20 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 return;
             }
             switch (m.type) {
+                case "pathOptions":
+                    await this.pathOptions(root, m.reveal);
+                    return;
+                case "listDirs": {
+                    const index = this.pathIndex.get(keyOf(root)) ?? (await this.loadPathIndex(root));
+                    this.post({ type: "pathTree", root, tree: this.pathTree(index, m.dirs) });
+                    return;
+                }
+                case "searchPaths":
+                    this.post({ type: "pathResults", root, requestId: m.requestId, items: await this.searchPaths(root, m.query) });
+                    return;
+                case "rememberPath":
+                    this.rememberPath(root, m.path);
+                    return;
                 case "loadLog": {
                     if (m.skip === 0) {
                         this.shown = { root, path: m.filter.path.trim() };

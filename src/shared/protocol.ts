@@ -288,6 +288,18 @@ export type WorkingAction = "stash" | "discardAll" | "cleanUntracked" | "openScm
  */
 export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "commit" | "stage" | "unstage";
 
+/** 路径模糊查找的一条结果；dir 为 true 表示目录（path 不带结尾的 /） */
+export interface PathMatch {
+    path: string;
+    dir: boolean;
+}
+
+/** 目录树的一层：子目录名、文件名（只含已跟踪的文件，各自已排序） */
+export interface PathDir {
+    dirs: string[];
+    files: string[];
+}
+
 /** webview → 扩展 */
 export type WebviewMessage =
     | { type: "ready" }
@@ -331,7 +343,15 @@ export type WebviewMessage =
     | { type: "resolveConflicts"; paths: string[]; side: ConflictSide }
     /** 已在编辑器里手动改好：标记为已解决（git add） */
     | { type: "markResolved"; path: string }
-    | { type: "toggleFavorite"; ref: string };
+    | { type: "toggleFavorite"; ref: string }
+    /** 打开路径下拉（回 pathOptions）：reveal 为要展开定位到的路径（当前的路径过滤），为空时定位到当前编辑器的文件 */
+    | { type: "pathOptions"; reveal: string }
+    /** 展开目录树时取这些目录的下一层（回 pathTree）；"" 为仓库根目录 */
+    | { type: "listDirs"; dirs: string[] }
+    /** 按关键字在已跟踪的文件 / 目录里模糊查找（回 pathResults） */
+    | { type: "searchPaths"; requestId: number; query: string }
+    /** 记入最近使用的路径 */
+    | { type: "rememberPath"; path: string };
 
 /** 扩展 → webview */
 export type ExtensionMessage =
@@ -362,6 +382,11 @@ export type ExtensionMessage =
     | { type: "showHistory"; root: string; path: string; follow: boolean }
     /** 定位到「未提交的改动」，显示冲突文件 */
     | { type: "showConflicts" }
+    /** current：当前编辑器的文件（相对仓库根目录，不在本仓库时没有）；recent：最近使用的路径，新的在前（不在已跟踪文件里的按目录算，不跟踪重命名） */
+    /** tree：根目录及 reveal 各级上层目录的下一层；reveal：实际定位到的路径（不存在时没有） */
+    | { type: "pathOptions"; root: string; current?: string; recent: PathMatch[]; tree: Record<string, PathDir>; reveal?: string }
+    | { type: "pathTree"; root: string; tree: Record<string, PathDir> }
+    | { type: "pathResults"; root: string; requestId: number; items: PathMatch[] }
     | { type: "error"; message: string }
     | { type: "busy"; busy: boolean };
 

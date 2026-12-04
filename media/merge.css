@@ -66,6 +66,10 @@ a:hover {
 }
 
 button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     font: inherit;
     color: var(--vscode-foreground);
     background: transparent;
@@ -73,6 +77,18 @@ button {
     border-radius: 3px;
     padding: 2px 8px;
     cursor: pointer;
+}
+
+.tb button svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+}
+
+.tb button.tb-icon {
+    width: 24px;
+    height: 22px;
+    padding: 0;
 }
 
 button:hover:not(:disabled) {
@@ -384,7 +400,15 @@ button.secondary:hover:not(:disabled) {
 
 .rtag a {
     display: none;
+    align-items: center;
+    justify-content: center;
     color: var(--vscode-textLink-foreground);
+}
+
+.rtag a svg {
+    width: 12px;
+    height: 12px;
+    display: block;
 }
 
 .cell.res:hover .rtag {
@@ -397,7 +421,7 @@ button.secondary:hover:not(:disabled) {
 }
 
 .cell.res:hover .rtag a {
-    display: inline;
+    display: inline-flex;
 }
 
 .k-conflict > .rtag {
@@ -463,10 +487,17 @@ button.secondary:hover:not(:disabled) {
 }
 
 .gs {
-    font-size: 14px;
-    line-height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
     color: var(--dim);
     user-select: none;
+}
+
+.gs svg {
+    width: 14px;
+    height: 14px;
 }
 
 /* 折叠的未改动段 */
@@ -533,4 +564,22 @@ textarea.edit {
     gap: 8px;
     padding: 6px 10px;
     border-top: 1px solid var(--border);
+}
+
+/* 没处理完点「应用」时的提示 */
+.ab .hint {
+    color: var(--hue-conflict);
+}
+
+/* 点「应用」被拦下时，跳到的那一处闪两下 */
+.cell.res.flash {
+    animation: m-flash 0.45s ease-in-out 2;
+}
+
+@keyframes m-flash {
+    50% {
+        outline: 2px solid var(--hue-conflict);
+        outline-offset: -2px;
+        background-color: color-mix(in srgb, var(--hue-conflict) 25%, transparent);
+    }
 }

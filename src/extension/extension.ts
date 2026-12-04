@@ -41,7 +41,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // 状态栏：对比 / 回滚当前文件，直接委托给内置 Git 命令（回滚由内置 Git 弹窗确认）
     const compareItem = vscode.window.createStatusBarItem("gitPanel.compareChanges", vscode.StatusBarAlignment.Left, 98.98);
     compareItem.name = "Git Panel 对比改动";
-    compareItem.text = "$(arrow-swap)";
+    compareItem.text = "$(diff)";
     compareItem.command = "gitPanel.compareChanges";
     compareItem.tooltip = "对比当前文件改动";
     const revertItem = vscode.window.createStatusBarItem("gitPanel.revertFile", vscode.StatusBarAlignment.Left, 98.97);
@@ -76,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         repoItem.text = `${op ? "$(warning)" : tracker.pinned ? "$(pinned)" : "$(source-control)"} Git: ${info.name}`;
         repoItem.tooltip =
             `Git Panel\n${info.root}\n点击：切换 Git 项目` + (tracker.pinned ? "\n已锁定当前仓库，不随编辑器切换" : "");
-        statusBar.text = `› ${name}${sync ? " " + sync : ""}` + (op ? ` · ${describeOperation(op)}` : "");
+        statusBar.text = `$(git-branch) ${name}${sync ? " " + sync : ""}` + (op ? ` · ${describeOperation(op)}` : "");
         statusBar.tooltip =
             `Git Panel\n${info.root}\n分支：${name}${sync ? `（${sync}）` : ""}` +
             (op ? `\n${describeOperation(op)}${op.detail ? `：${op.detail}` : ""}\n点击：继续 / 中止` : "\n点击：分支与操作");

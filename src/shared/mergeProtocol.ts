@@ -52,7 +52,7 @@ export type MergeToWebview =
 /** webview → 扩展 */
 export type MergeFromWebview =
     | { type: "ready" }
-    /** 写回工作区文件并标记为已解决；unresolved 为还没处理的冲突数，大于 0 时扩展端先确认 */
+    /** 写回工作区文件并标记为已解决；unresolved 为还没处理的改动块数，webview 只在为 0 时发送，扩展端大于 0 时拒绝 */
     | { type: "apply"; lines: string[]; unresolved: number }
     /** 整个文件用某一边（checkout --ours/--theirs + add） */
     | { type: "acceptSide"; side: ConflictSide }

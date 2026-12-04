@@ -60,7 +60,8 @@
       {
         "command": "gitPanel.showLog",
         "title": "显示 Git 日志",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(git-commit)"
       },
       {
         "command": "gitPanel.showHistory",
@@ -78,7 +79,7 @@
         "command": "gitPanel.compareChanges",
         "title": "对比当前文件改动",
         "category": "Git Panel",
-        "icon": "$(arrow-swap)"
+        "icon": "$(diff)"
       },
       {
         "command": "gitPanel.revertFile",
@@ -95,27 +96,32 @@
       {
         "command": "gitPanel.continueOperation",
         "title": "继续合并 / 变基 / Cherry-pick",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(play)"
       },
       {
         "command": "gitPanel.abortOperation",
         "title": "中止合并 / 变基 / Cherry-pick",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(circle-slash)"
       },
       {
         "command": "gitPanel.branches",
         "title": "分支…",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(git-branch)"
       },
       {
         "command": "gitPanel.switchRepo",
         "title": "切换 Git 项目…",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(repo)"
       },
       {
         "command": "gitPanel.refresh",
         "title": "刷新",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(refresh)"
       },
       {
         "command": "gitPanel.openWorkingFile",
@@ -132,7 +138,8 @@
       {
         "command": "gitPanel.closeDiff",
         "title": "关闭对比",
-        "category": "Git Panel"
+        "category": "Git Panel",
+        "icon": "$(close)"
       }
     ],
     "menus": {

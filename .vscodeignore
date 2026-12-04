@@ -17,4 +17,6 @@ node_modules/**/*.d.ts
 AGENTS.md
 CLAUDE.md
 .claude/**
+.agents/**
+.gemini/**
 .impeccable/**

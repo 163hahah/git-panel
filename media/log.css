@@ -85,7 +85,7 @@ a:hover {
 
 .toolbar input,
 .toolbar select,
-#branch-search {
+.branch-search-wrap input {
     height: 22px;
     background: var(--vscode-input-background);
     color: var(--vscode-input-foreground);
@@ -98,7 +98,7 @@ a:hover {
 
 .toolbar input:focus,
 .toolbar select:focus,
-#branch-search:focus {
+.branch-search-wrap input:focus {
     border-color: var(--vscode-focusBorder);
 }
 
@@ -110,8 +110,35 @@ a:hover {
     font-weight: 600;
 }
 
+/* 输入框前置小图标（搜索、作者、路径、分支搜索共用） */
+.input-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.input-icon {
+    position: absolute;
+    left: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    color: var(--dim);
+    pointer-events: none;
+}
+
+.input-icon svg {
+    width: 13px;
+    height: 13px;
+}
+
+.input-wrap > input {
+    padding-left: 23px;
+}
+
 #f-text {
-    width: 170px;
+    width: 184px;
 }
 
 /* 作者：输入框 + 右侧下拉按钮，看起来就是可选择的 */
@@ -122,7 +149,7 @@ a:hover {
 }
 
 #f-author {
-    width: 130px;
+    width: 144px;
     padding-right: 22px;
 }
 
@@ -156,7 +183,178 @@ a:hover {
 }
 
 #f-path {
-    width: 170px;
+    width: 184px;
+    padding-right: 22px;
+}
+
+/* 与作者框一样隐藏原生清除按钮（会和下拉按钮重叠）；清空用历史标签的 × 或下拉里的「整个仓库」 */
+#f-path::-webkit-search-cancel-button {
+    display: none;
+}
+
+/* 路径框左侧的文件夹图标可点击，打开快捷选项 */
+.input-icon.path-pick {
+    pointer-events: auto;
+    left: 2px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    justify-content: center;
+    border: none;
+    border-radius: 2px;
+}
+
+.input-icon.path-pick:hover {
+    color: var(--vscode-foreground);
+}
+
+/* 路径下拉浮层：上面是快捷项 / 最近使用，下面是仓库目录树；输入关键字时换成查找结果 */
+.path-pop {
+    position: fixed;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+    color: var(--vscode-menu-foreground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-menu-border, var(--border));
+    border-radius: 4px;
+    box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.35));
+}
+
+.pp-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px 0;
+    outline: none;
+}
+
+.pp-head {
+    padding: 6px 10px 2px;
+    font-size: 0.85em;
+    color: var(--dim);
+}
+
+.pp-row,
+.pp-loading {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 22px;
+    padding: 0 8px 0 10px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+/* 目录树按层级缩进 */
+.pp-row.tree,
+.pp-loading {
+    padding-left: calc(6px + var(--d, 0) * 14px);
+}
+
+.pp-loading {
+    color: var(--dim);
+    cursor: default;
+    padding-left: calc(30px + var(--d, 0) * 14px);
+}
+
+.pp-row:hover {
+    background: var(--vscode-list-hoverBackground, var(--hover));
+}
+
+.pp-row.active {
+    background: var(--vscode-menu-selectionBackground, var(--sel-active-bg));
+    color: var(--vscode-menu-selectionForeground, var(--sel-active-fg));
+}
+
+.pp-row .twisty {
+    flex: none;
+}
+
+.pp-icon {
+    flex: none;
+    display: inline-flex;
+    color: var(--dim);
+}
+
+.pp-row.active .pp-icon {
+    color: inherit;
+}
+
+.pp-icon svg,
+.pp-check svg {
+    width: 14px;
+    height: 14px;
+}
+
+.pp-name {
+    flex: none;
+}
+
+.pp-row.sel .pp-name {
+    font-weight: 600;
+}
+
+.pp-dir {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--dim);
+    font-size: 0.92em;
+}
+
+.pp-row.active .pp-dir {
+    color: inherit;
+    opacity: 0.75;
+}
+
+.pp-tag {
+    flex: none;
+    padding: 0 5px;
+    font-size: 0.85em;
+    border-radius: 3px;
+    color: var(--vscode-badge-foreground);
+    background: var(--vscode-badge-background);
+}
+
+.pp-check {
+    flex: none;
+    display: inline-flex;
+    color: var(--vscode-charts-green, #89d185);
+}
+
+/* 目录行右侧「选择」：悬停或键盘高亮时才显示 */
+.pp-pick {
+    margin-left: auto;
+    flex: none;
+    height: 18px;
+    padding: 0 8px;
+    font-size: 0.9em;
+    visibility: hidden;
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    border-radius: 3px;
+}
+
+.pp-pick:hover:not(:disabled) {
+    background: var(--vscode-button-hoverBackground);
+}
+
+.pp-row:hover .pp-pick,
+.pp-row.active .pp-pick {
+    visibility: visible;
+}
+
+.pp-foot {
+    flex: none;
+    padding: 4px 10px;
+    font-size: 0.85em;
+    color: var(--dim);
+    border-top: 1px solid var(--vscode-menu-separatorBackground, var(--border));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .toolbar input[type="date"] {
@@ -181,8 +379,13 @@ button {
     cursor: pointer;
 }
 
-button:hover {
+button:hover:not(:disabled) {
     background: var(--vscode-toolbar-hoverBackground, var(--hover));
+}
+
+button:disabled {
+    opacity: 0.4;
+    cursor: default;
 }
 
 .icon-btn {
@@ -205,7 +408,16 @@ button:hover {
 }
 
 .text-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     padding: 0 8px;
+}
+
+.text-btn svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
 }
 
 .chip {
@@ -307,7 +519,15 @@ button:hover {
 }
 
 .op-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
     color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.op-icon svg {
+    width: 14px;
+    height: 14px;
 }
 
 /* 冲突已全部解决：黄条变绿，提示可以继续 */
@@ -383,9 +603,15 @@ button:hover {
 
 /* ---------------------------------------------------------------- 分支树 */
 
-#branch-search {
+.branch-search-wrap {
     margin: 4px 6px;
     flex-shrink: 0;
+    display: flex;
+}
+
+#branch-search {
+    width: 100%;
+    min-width: 0;
 }
 
 .tree {
@@ -539,9 +765,19 @@ button:hover {
 }
 
 .star {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
     color: var(--dim);
     visibility: hidden;
-    font-size: 11px;
+}
+
+.star svg {
+    width: 12px;
+    height: 12px;
 }
 
 .t-item:hover .star,
@@ -890,10 +1126,19 @@ button:hover {
 }
 
 .files-mode a {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     padding: 0 6px;
     color: var(--dim);
     cursor: pointer;
     text-decoration: none;
+}
+
+.files-mode a svg {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
 }
 
 .files-mode a:hover {
@@ -1164,6 +1409,18 @@ button:hover {
     text-overflow: ellipsis;
 }
 
+.f-dir-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--dim);
+}
+
+.f-dir-icon svg {
+    width: 14px;
+    height: 14px;
+}
+
 .f-item.dir .f-name {
     color: var(--dim);
 }
@@ -1216,7 +1473,15 @@ button:hover {
 }
 
 .cg-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
     color: var(--conflict);
+}
+
+.cg-icon svg {
+    width: 14px;
+    height: 14px;
 }
 
 .cg-progress {
@@ -1381,7 +1646,7 @@ button:hover {
 }
 
 .diff-title {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1406,14 +1671,36 @@ button:hover {
 
 .diff-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 4px 6px;
+    max-width: 100%;
     flex-shrink: 0;
     white-space: nowrap;
 }
 
 .diff-actions > a {
     cursor: pointer;
+}
+
+.diff-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    text-decoration: none;
+}
+
+.diff-act:hover {
+    text-decoration: none;
+    background: var(--vscode-toolbar-hoverBackground, var(--hover));
+}
+
+.diff-act svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
 }
 
 .diff-body {

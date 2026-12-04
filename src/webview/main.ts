@@ -10,6 +10,8 @@ import type {
     FileDiff,
     LogFilter,
     OperationKind,
+    PathDir,
+    PathMatch,
     Refs,
     RepoInfo,
     Stash,
@@ -210,6 +212,93 @@ function copy(text: string): void {
     );
 }
 
+// ------------------------------------------------------------------ SVG 图标
+
+/** 统一 16×16 线条 SVG，描边粗细 1.3，颜色跟随 currentColor */
+const kTreeIcon = (body: string, fill = "none") =>
+    `<svg viewBox="0 0 16 16" fill="${fill}" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+
+const kBranchPath = `<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="4.5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`;
+
+const kTreeIcons = {
+    branch: kTreeIcon(kBranchPath),
+    current: kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7" fill="currentColor"/><circle cx="4.5" cy="12.5" r="1.7" fill="currentColor"/><circle cx="11.5" cy="4.5" r="1.7" fill="currentColor"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`),
+    remote: kTreeIcon(`<path d="M4.6 12.5h6.9a2.8 2.8 0 0 0 .3-5.6 3.9 3.9 0 0 0-7.5-.3A3 3 0 0 0 4.6 12.5z"/>`),
+    /** 堆叠图层：表示全部提交 / 全部分支 */
+    all: kTreeIcon(`<path d="M8 2.2 2.5 5.2 8 8.2l5.5-3z"/><path d="M2.5 8 8 11l5.5-3M2.5 10.8 8 13.8l5.5-3"/>`),
+    head: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2" fill="currentColor"/>`),
+    tag: kTreeIcon(`<path d="M2.5 2.5h5.3l5.7 5.7-5.3 5.3-5.7-5.7z"/><circle cx="5.4" cy="5.4" r="1" fill="currentColor"/>`),
+    stash: kTreeIcon(`<rect x="2" y="3" width="12" height="3.2" rx=".8"/><path d="M3 6.2v6.3h10V6.2M6.5 9h3"/>`),
+    checkout: kTreeIcon(`<path d="M9 3.5h3.5v9H9M2.5 8h7M6.5 5l3 3-3 3"/>`),
+    compare: kTreeIcon(`<path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13"/>`),
+    pull: kTreeIcon(`<path d="M8 2.5v8.5M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/>`),
+    push: kTreeIcon(`<path d="M8 13.5V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10"/>`),
+};
+
+const kUiIcons = {
+    refresh: kTreeIcon(`<path d="M13.3 8a5.3 5.3 0 1 1-1.5-3.7l1.5 1.5"/><path d="M13.3 2.7v3.1h-3.1"/>`),
+    fetch: kTreeIcon(`<path d="M12.2 10.2a2.5 2.5 0 0 0 .4-5 3.6 3.6 0 0 0-7-.6 2.7 2.7 0 0 0-.3 5.4"/><path d="M8 7v6.2M5.7 11 8 13.3 10.3 11"/>`),
+    clear: kTreeIcon(`<path d="M2.5 3.5h11l-4.1 4.7v4.1l-2.8 1.3V8.2z"/><path d="M10.8 10.8 13.8 13.8M13.8 10.8l-3 3"/>`),
+    search: kTreeIcon(`<circle cx="7" cy="7" r="4.2"/><path d="M10.1 10.1 13.5 13.5"/>`),
+    user: kTreeIcon(`<circle cx="8" cy="5.3" r="2.6"/><path d="M3 13.3c0-2.3 2.2-3.7 5-3.7s5 1.4 5 3.7"/>`),
+    folder: kTreeIcon(`<path d="M2 4.3a1 1 0 0 1 1-1h3.2l1.4 1.4H13a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>`),
+    folderOpen: kTreeIcon(`<path d="M2 4.3a1 1 0 0 1 1-1h3.2l1.4 1.4H13a1 1 0 0 1 1 1v1.4H4.5L2.4 12.8"/><path d="M4.3 7.1h9.7l-1.4 5.7H2.5z"/>`),
+    pin: (on: boolean) =>
+        kTreeIcon(`<path d="M10.2 2.2 13.8 5.8l-1.3 1.3-.8-.3-2.5 2.5.4 2.4-1.1 1.1-2.6-2.6-3.1 3.1-.7-.7 3.1-3.1L2.6 6.9l1.1-1.1 2.4.4 2.5-2.5-.3-.8z" fill="${on ? "currentColor" : "none"}"/>`),
+    star: (on: boolean) =>
+        kTreeIcon(`<path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4-2.9-2.8 4-.6z" fill="${on ? "currentColor" : "none"}"/>`),
+    warn: kTreeIcon(`<path d="M8 2.5 13.8 13H2.2z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.4" r=".6" fill="currentColor" stroke="none"/>`),
+    checkCircle: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><path d="M5.4 8.2 7.2 10l3.5-3.7"/>`),
+    check: kTreeIcon(`<path d="M3.2 8.4 6.4 11.6 12.8 4.8"/>`),
+    stage: kTreeIcon(`<path d="M8 3.5v9M3.5 8h9"/>`),
+    unstage: kTreeIcon(`<path d="M3.5 8h9"/>`),
+    open: kTreeIcon(`<path d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"/><path d="M9 2.5V6h3.5"/>`),
+    rollback: kTreeIcon(`<path d="M3.5 6.5H10a3 3 0 0 1 0 6H7"/><path d="M6 3.5 3 6.5l3 3"/>`),
+    split: kTreeIcon(`<rect x="2.2" y="3" width="11.6" height="10" rx="1"/><path d="M8 3v10"/>`),
+    unified: kTreeIcon(`<rect x="2.2" y="3" width="11.6" height="10" rx="1"/><path d="M4.5 6.3h7M4.5 9.7h7"/>`),
+    wrap: kTreeIcon(`<path d="M2.5 4.5h11M2.5 8h8.3a2.2 2.2 0 1 1 0 4.4H8.5"/><path d="M10.2 10.6 8.3 12.4l1.9 1.8"/>`),
+    expand: kTreeIcon(`<path d="M3.2 6.2 8 2.8l4.8 3.4M3.2 9.8 8 13.2l4.8-3.4"/>`),
+    collapse: kTreeIcon(`<path d="M3.2 3.2 8 6.5l4.8-3.3M3.2 12.8 8 9.5l4.8 3.3"/>`),
+    openEditor: kTreeIcon(`<path d="M7 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9"/><path d="M9.5 2.5h4v4M8 8l5.5-5.5"/>`),
+    files: kTreeIcon(`<path d="M5 2.5h4.5l3 3v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5v3h3M2.5 5.5v7.5a1 1 0 0 0 1 1h6.5"/>`),
+};
+
+/** 右键菜单图标：比较（蓝）、合并（橙）、Cherry-pick（紫）、Revert（黄）用醒目色区分易混相邻项，其余复用统一线性 SVG */
+const kMenuIcons = {
+    compare: `<span class="mi-compare">${kTreeIcons.compare}</span>`,
+    merge: `<span class="mi-merge">${kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="10" r="1.7"/><path d="M4.5 5.2v5.6M4.5 5.2c0 3 2.6 4.8 5.3 4.8"/>`)}</span>`,
+    cherryPick: `<span class="mi-cherry">${kTreeIcon(`<circle cx="4.8" cy="11.3" r="2.1"/><circle cx="11.3" cy="11.3" r="2.1"/><path d="M5.1 9.2C5.7 6.2 7.3 4 9.5 2.5M11.1 9.2C10.8 6.5 10.3 4.2 9.5 2.5M9.5 2.5l3-.4"/>`)}</span>`,
+    revert: `<span class="mi-revert">${kUiIcons.rollback}</span>`,
+    copy: kTreeIcon(`<rect x="5" y="5" width="8" height="8.5" rx="1"/><path d="M3 10.5V3.2a1 1 0 0 1 1-1h7.2"/>`),
+    browser: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><path d="M2.8 8h10.4M8 2.5c1.8 1.8 1.8 9.2 0 11M8 2.5c-1.8 1.8-1.8 9.2 0 11"/>`),
+    newBranch: kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 3.5v4M9.5 5.5h4"/>`),
+    tag: kTreeIcons.tag,
+    checkout: kTreeIcons.checkout,
+    head: kTreeIcons.head,
+    rebase: kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="5.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.1c0 2-3.2 2.2-5.4 3.4M8.5 3.5l1.6 1.6-1.6 1.6"/>`),
+    undoCommit: kTreeIcon(`<path d="M4 5.5h6a3.5 3.5 0 0 1 0 7H6"/><path d="M6.2 3.2 3.8 5.5l2.4 2.3"/>`),
+    squash: kTreeIcon(`<path d="M8 2v4M5.8 4.2 8 6.4l2.2-2.2M8 14v-4M5.8 11.8 8 9.6l2.2 2.2M3 8h10"/>`),
+    reset: kTreeIcon(`<path d="M3.2 7.5a5 5 0 1 1 1.4 4.1"/><path d="M3.2 3.8v3.7H7"/>`),
+    pull: kTreeIcons.pull,
+    push: kTreeIcons.push,
+    rename: kTreeIcon(`<path d="M10.8 2.8 13.2 5.2 6 12.4l-3.2.8.8-3.2z"/>`),
+    filter: kTreeIcon(`<path d="M2.5 3.5h11l-4.2 4.8v4.2l-2.6 1.2V8.3z"/>`),
+    star: kUiIcons.star(false),
+    trash: kTreeIcon(`<path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.7 8.8h5.6l.7-8.8M6.8 7v4M9.2 7v4"/>`),
+    stash: kTreeIcons.stash,
+    pop: kTreeIcon(`<rect x="2" y="6.5" width="12" height="6.8" rx=".8"/><path d="M8 9.8V2.5M5.5 5 8 2.5 10.5 5"/>`),
+    stage: kUiIcons.stage,
+    unstage: kUiIcons.unstage,
+    commit: kUiIcons.check,
+    ignore: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><path d="M4.2 11.8 11.8 4.2"/>`),
+    diff: kUiIcons.split,
+    open: kUiIcons.open,
+    history: kTreeIcon(`<circle cx="8.5" cy="8" r="5"/><path d="M8.5 5.2V8l2 1.4M3.5 5.5v2.7h2.7"/>`),
+    scm: kTreeIcons.branch,
+    rollback: kUiIcons.rollback,
+    locate: kTreeIcon(`<circle cx="8" cy="8" r="4.5"/><path d="M8 1.8v2.4M8 11.8v2.4M1.8 8h2.4M11.8 8h2.4"/>`),
+};
+
 // ------------------------------------------------------------------ 右键菜单
 
 /** icon：菜单项前的图标（kMenuIcons 中的 HTML），用于区分容易点错的相邻项 */
@@ -258,14 +347,18 @@ function buildShell(): void {
 <div class="toolbar">
   <select id="repo" title="当前仓库（随编辑器 / 源代码管理选中自动切换）"></select>
   <button id="pin" class="icon-btn" title="锁定当前仓库"></button>
-  <button id="refresh" class="icon-btn" title="刷新">⟳</button>
-  <button id="fetch" class="text-btn" title="git fetch --all --prune">Fetch</button>
+  <button id="refresh" class="icon-btn" title="刷新">${kUiIcons.refresh}</button>
+  <button id="fetch" class="text-btn" title="git fetch --all --prune">${kUiIcons.fetch}<span>Fetch</span></button>
   <button id="goto-head" class="icon-btn" title="定位到 HEAD">${kTreeIcons.head}</button>
   <span class="tb-sep"></span>
   <span id="f-history" class="chip active history hidden" title="正在查看该路径的历史"></span>
-  <input id="f-text" type="search" placeholder="提交信息 / 哈希" spellcheck="false">
+  <span class="input-wrap">
+    <span class="input-icon">${kUiIcons.search}</span>
+    <input id="f-text" type="search" placeholder="提交信息 / 哈希" spellcheck="false">
+  </span>
   <span id="f-branch" class="chip" title="点击左侧分支进行过滤，Ctrl 点击可多选"></span>
-  <span class="combo">
+  <span class="combo input-wrap">
+    <span class="input-icon">${kUiIcons.user}</span>
     <input id="f-author" type="search" placeholder="作者" list="authors" spellcheck="false">
     <button id="f-author-btn" class="combo-btn" title="选择作者"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   </span>
@@ -273,14 +366,21 @@ function buildShell(): void {
   <input id="f-since" type="date" title="起始日期">
   <span class="dim">–</span>
   <input id="f-until" type="date" title="截止日期">
-  <input id="f-path" type="search" placeholder="路径（相对仓库根目录）" spellcheck="false">
-  <button id="f-clear" class="text-btn" title="清除全部过滤条件">清除</button>
+  <span class="combo input-wrap path-combo">
+    <button id="f-path-pick" class="input-icon path-pick" title="选择路径：当前文件、最近使用、浏览…">${kUiIcons.folder}</button>
+    <input id="f-path" type="search" placeholder="路径（相对仓库根目录）" spellcheck="false" autocomplete="off">
+    <button id="f-path-btn" class="combo-btn" title="选择路径"><svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </span>
+  <button id="f-clear" class="text-btn" title="清除全部过滤条件">${kUiIcons.clear}<span>清除</span></button>
 </div>
 <div id="progress" class="progress"></div>
 <div id="op-banner" class="op-banner hidden"></div>
 <div class="main">
   <div class="pane branches" id="branches-pane">
-    <input id="branch-search" type="search" placeholder="搜索分支" spellcheck="false">
+    <span class="input-wrap branch-search-wrap">
+      <span class="input-icon">${kUiIcons.search}</span>
+      <input id="branch-search" type="search" placeholder="搜索分支" spellcheck="false">
+    </span>
     <div id="branch-tree" class="tree" tabindex="0"></div>
   </div>
   <div class="splitter" id="split-left"></div>
@@ -295,6 +395,7 @@ function buildShell(): void {
   <div class="pane details" id="details"></div>
 </div>
 <div id="menu" class="menu hidden"></div>
+<div id="path-pop" class="path-pop hidden"><div id="path-list" class="pp-list" tabindex="-1"></div><div id="path-foot" class="pp-foot"></div></div>
 <div id="toast" class="toast"></div>`;
 
     applyPaneWidths();
@@ -309,9 +410,14 @@ function buildShell(): void {
     });
 
     const onText = debounce(() => {
-        filter.text = ($("f-text") as HTMLInputElement).value;
-        filter.author = ($("f-author") as HTMLInputElement).value;
+        const text = ($("f-text") as HTMLInputElement).value;
+        const author = ($("f-author") as HTMLInputElement).value;
         const path = ($("f-path") as HTMLInputElement).value;
+        if (text === filter.text && author === filter.author && path === filter.path) {
+            return;
+        }
+        filter.text = text;
+        filter.author = author;
         if (path !== filter.path) {
             // 手动输入的路径不确定是文件还是目录，不跟踪重命名
             filter.path = path;
@@ -334,6 +440,7 @@ function buildShell(): void {
             showAuthorMenu();
         }
     });
+    setupPathCombo();
     for (const id of ["f-since", "f-until"]) {
         $(id).addEventListener("change", () => {
             filter.since = ($("f-since") as HTMLInputElement).value;
@@ -413,8 +520,12 @@ function buildShell(): void {
     new ResizeObserver(() => applyInfoHeight()).observe($("details"));
 
     document.addEventListener("mousedown", (e) => {
-        if (!(e.target as HTMLElement).closest("#menu")) {
+        const t = e.target as HTMLElement;
+        if (!t.closest("#menu")) {
             hideMenu();
+        }
+        if (!t.closest("#path-pop") && !t.closest(".path-combo")) {
+            hidePathPop();
         }
     });
     document.addEventListener("keydown", (e) => {
@@ -422,7 +533,10 @@ function buildShell(): void {
             hideMenu();
         }
     });
-    window.addEventListener("blur", hideMenu);
+    window.addEventListener("blur", () => {
+        hideMenu();
+        hidePathPop();
+    });
 }
 
 function applyPaneWidths(): void {
@@ -537,8 +651,16 @@ function renderToolbar(): void {
     const pin = $("pin");
     pin.classList.toggle("on", pinned);
     pin.title = pinned ? "已锁定：不随编辑器 / 源代码管理切换（点击解锁）" : "锁定当前仓库";
-    pin.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16"><path d="M9.6 1.5 14.5 6.4l-1.2 1.2-.9-.3-2.7 2.7.3 2.8-1.2 1.2-2.8-2.8L2.5 14.5l-.9-.1-.1-.9 3.3-3.5L2 7.2 3.2 6l2.8.3 2.7-2.7-.3-.9z" fill="${pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.1"/></svg>`;
+    pin.innerHTML = kUiIcons.pin(pinned);
     $("goto-head").title = refs?.head ? `定位到 HEAD（${refs.headBranch ?? `游离 ${refs.head.slice(0, 8)}`}）` : "定位到 HEAD";
+    updateClearButton();
+}
+
+function updateClearButton(): void {
+    const btn = document.getElementById("f-clear") as HTMLButtonElement | null;
+    if (btn) {
+        btn.disabled = activeFilterLabels().length === 0;
+    }
 }
 
 function renderBanner(): void {
@@ -556,7 +678,7 @@ function renderBanner(): void {
     const canSkip = op.kind === "rebase" || op.kind === "cherryPick";
     el.classList.toggle("ok", !op.conflicts);
     el.innerHTML =
-        `<span class="op-icon">${op.conflicts ? "⚠" : "✓"}</span>` +
+        `<span class="op-icon">${op.conflicts ? kUiIcons.warn : kUiIcons.checkCircle}</span>` +
         `<span class="op-text"><b>${text}进行中</b>${op.progress ? `（${esc(op.progress)}）` : ""} — ${status}${op.detail ? ` <span class="dim">${esc(op.detail)}</span>` : ""}</span>` +
         (op.conflicts
             ? `<button class="text-btn primary" data-op="files" title="定位到冲突文件">解决冲突</button>`
@@ -627,6 +749,7 @@ function syncFilterInputs(): void {
     ($("f-path") as HTMLInputElement).value = filter.path;
     renderBranchChip();
     renderHistoryChip();
+    updateClearButton();
 }
 
 /**
@@ -652,6 +775,7 @@ function setBranchFilter(branches: string[]): void {
     filter.branches = branches;
     renderBranchChip();
     renderBranches();
+    updateClearButton();
     reloadLog(true);
 }
 
@@ -770,35 +894,6 @@ function buildTree(rootPath: string, items: { name: string; display: string; dat
     return root;
 }
 
-/** 分支树图标：16×16 线条 SVG，颜色跟随 currentColor */
-const kTreeIcon = (body: string, fill = "none") =>
-    `<svg viewBox="0 0 16 16" fill="${fill}" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
-const kBranchPath = `<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="4.5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`;
-const kTreeIcons = {
-    branch: kTreeIcon(kBranchPath),
-    current: kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7" fill="currentColor"/><circle cx="4.5" cy="12.5" r="1.7" fill="currentColor"/><circle cx="11.5" cy="4.5" r="1.7" fill="currentColor"/><path d="M4.5 5.2v5.6M11.5 6.2v.6c0 2.6-7 1.6-7 4"/>`),
-    remote: kTreeIcon(`<path d="M4.6 12.5h6.9a2.8 2.8 0 0 0 .3-5.6 3.9 3.9 0 0 0-7.5-.3A3 3 0 0 0 4.6 12.5z"/>`),
-    all: kTreeIcon(`<circle cx="3.5" cy="3.5" r="1.5"/><circle cx="3.5" cy="12.5" r="1.5"/><circle cx="8.5" cy="5" r="1.5"/><circle cx="13" cy="6.5" r="1.5"/><path d="M3.5 5v6M8.5 6.5c0 2.5-5 1.8-5 4.5M13 8c0 2.8-9.5 1.5-9.5 3"/>`),
-    head: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2" fill="currentColor"/>`),
-    tag: kTreeIcon(`<path d="M2.5 2.5h5.3l5.7 5.7-5.3 5.3-5.7-5.7z"/><circle cx="5.4" cy="5.4" r="1" fill="currentColor"/>`),
-    stash: kTreeIcon(`<rect x="2" y="3" width="12" height="3.2" rx=".8"/><path d="M3 6.2v6.3h10V6.2M6.5 9h3"/>`),
-    // 分支行悬停按钮
-    checkout: kTreeIcon(`<path d="M9 3.5h3.5v9H9M2.5 8h7M6.5 5l3 3-3 3"/>`),
-    compare: kTreeIcon(`<path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13"/>`),
-    pull: kTreeIcon(`<path d="M8 2.5v8.5M4.5 7.5 8 11l3.5-3.5M3 13.5h10"/>`),
-    push: kTreeIcon(`<path d="M8 13.5V5M4.5 8.5 8 5l3.5 3.5M3 2.5h10"/>`),
-};
-
-/** 右键菜单图标：比较（蓝）、合并（橙）、Cherry-pick（紫）、Revert（黄）用不同形状 + 颜色，避免误点 */
-const kMenuIcons = {
-    compare: `<span class="mi-compare">${kTreeIcons.compare}</span>`,
-    merge: `<span class="mi-merge">${kTreeIcon(`<circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="10" r="1.7"/><path d="M4.5 5.2v5.6M4.5 5.2c0 3 2.6 4.8 5.3 4.8"/>`)}</span>`,
-    // 两颗樱桃：把别处的单个提交摘过来
-    cherryPick: `<span class="mi-cherry">${kTreeIcon(`<circle cx="4.5" cy="11.5" r="2.2"/><circle cx="11.5" cy="11.5" r="2.2"/><path d="M4.8 9.3C5.5 6 7.2 3.8 9.5 2.5M11.3 9.3C11 6.5 10.4 4.2 9.5 2.5M9.5 2.5l3-.5"/>`)}</span>`,
-    // 回退箭头：生成一个反向提交
-    revert: `<span class="mi-revert">${kTreeIcon(`<path d="M3 6.5h7a3.5 3.5 0 0 1 0 7H6.5M5.5 4 3 6.5 5.5 9"/>`)}</span>`,
-};
-
 function renderBranches(): void {
     const tree = $("branch-tree");
     if (!refs) {
@@ -834,7 +929,7 @@ function renderBranches(): void {
         const icon = b.current
             ? `<span class="b-icon current" title="当前分支">${kTreeIcons.current}</span>`
             : `<span class="b-icon">${b.remote ? kTreeIcons.remote : kTreeIcons.branch}</span>`;
-        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${quick}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">★</span>${track}</div>`;
+        return `<div class="t-item branch${active.has(ref) ? " active" : ""}${b.current ? " is-current" : ""}" data-ref="${esc(ref)}" data-remote="${b.remote ? 1 : 0}" style="padding-left:${8 + depth * 12}px" title="${esc(ref)}">${icon}<span class="t-label">${esc(text)}</span>${quick}<span class="star${fav.has(ref) ? " on" : ""}" data-star="${esc(ref)}" title="${fav.has(ref) ? "取消收藏" : "收藏"}">${kUiIcons.star(fav.has(ref))}</span>${track}</div>`;
     };
     const folder = (key: string, label: string, depth: number, count?: number) => {
         const collapsed = isCollapsed(key);
@@ -1084,39 +1179,39 @@ function onBranchClick(e: MouseEvent): void {
 function stashMenu(s: Stash): MenuItem[] {
     const act = (action: StashAction) => () => post({ type: "stashAction", action, ref: s.ref, hash: s.hash });
     return [
-        { label: "恢复（Pop：应用后删除这条 stash）", run: act("pop") },
-        { label: "应用（Apply：保留这条 stash）", run: act("apply") },
-        { label: "从此 stash 新建分支…", run: act("branch") },
+        { label: "恢复（Pop：应用后删除这条 stash）", run: act("pop"), icon: kMenuIcons.pop },
+        { label: "应用（Apply：保留这条 stash）", run: act("apply"), icon: kMenuIcons.stash },
+        { label: "从此 stash 新建分支…", run: act("branch"), icon: kMenuIcons.newBranch },
         "-",
-        { label: "查看改动", run: () => selectStash(s.hash) },
-        { label: "定位到创建时的提交", run: () => revealCommit(s.base) },
-        { label: `复制名称（${s.ref}）`, run: () => copy(s.ref) },
+        { label: "查看改动", run: () => selectStash(s.hash), icon: kMenuIcons.diff },
+        { label: "定位到创建时的提交", run: () => revealCommit(s.base), icon: kMenuIcons.locate },
+        { label: `复制名称（${s.ref}）`, run: () => copy(s.ref), icon: kMenuIcons.copy },
         "-",
-        { label: "删除（Drop）…", run: act("drop"), danger: true },
+        { label: "删除（Drop）…", run: act("drop"), danger: true, icon: kMenuIcons.trash },
     ];
 }
 
 function tagMenu(name: string): MenuItem[] {
     return [
-        { label: "只看此标签", run: () => setBranchFilter([name]) },
-        { label: `从 ${name} 新建分支…`, run: () => post({ type: "branchAction", action: "newBranchFrom", ref: name, remote: false }) },
+        { label: "只看此标签", run: () => setBranchFilter([name]), icon: kMenuIcons.filter },
+        { label: `从 ${name} 新建分支…`, run: () => post({ type: "branchAction", action: "newBranchFrom", ref: name, remote: false }), icon: kMenuIcons.newBranch },
         "-",
-        { label: "推送到远程…", run: () => post({ type: "tagAction", action: "push", name }) },
-        { label: "复制标签名", run: () => copy(name) },
+        { label: "推送到远程…", run: () => post({ type: "tagAction", action: "push", name }), icon: kMenuIcons.push },
+        { label: "复制标签名", run: () => copy(name), icon: kMenuIcons.copy },
         "-",
-        { label: "删除本地标签…", run: () => post({ type: "tagAction", action: "delete", name }), danger: true },
+        { label: "删除本地标签…", run: () => post({ type: "tagAction", action: "delete", name }), danger: true, icon: kMenuIcons.trash },
     ];
 }
 
 function workingMenu(): MenuItem[] {
     const act = (action: WorkingAction) => () => post({ type: "workingAction", action });
     return [
-        { label: "提交…", run: () => post({ type: "workingFilesAction", action: "commit", paths: [] }) },
-        { label: "Stash 改动…", run: act("stash") },
-        { label: "打开源代码管理", run: act("openScm") },
+        { label: "提交…", run: () => post({ type: "workingFilesAction", action: "commit", paths: [] }), icon: kMenuIcons.commit },
+        { label: "Stash 改动…", run: act("stash"), icon: kMenuIcons.stash },
+        { label: "打开源代码管理", run: act("openScm"), icon: kMenuIcons.scm },
         "-",
-        { label: "丢弃全部已跟踪文件的改动（reset --hard）…", run: act("discardAll"), danger: true },
-        { label: "删除未跟踪的文件（clean）…", run: act("cleanUntracked"), danger: true },
+        { label: "丢弃全部已跟踪文件的改动（reset --hard）…", run: act("discardAll"), danger: true, icon: kMenuIcons.rollback },
+        { label: "删除未跟踪的文件（clean）…", run: act("cleanUntracked"), danger: true, icon: kMenuIcons.trash },
     ];
 }
 
@@ -1156,16 +1251,16 @@ function branchMenu(ref: string, remote: boolean): MenuItem[] {
     const act = (action: BranchAction) => () => post({ type: "branchAction", action, ref, remote });
     const items: MenuItem[] = [];
     if (!isCurrent) {
-        items.push({ label: "Checkout", run: act("checkout") });
+        items.push({ label: "Checkout", run: act("checkout"), icon: kMenuIcons.checkout });
     }
-    items.push({ label: `从 ${ref} 新建分支…`, run: act("newBranchFrom") });
+    items.push({ label: `从 ${ref} 新建分支…`, run: act("newBranchFrom"), icon: kMenuIcons.newBranch });
     if (!isCurrent) {
         items.push(
             "-",
             { label: `与 ${cur} 比较文件`, run: () => compareBranchFiles(ref, cur, "ref"), icon: kMenuIcons.compare },
             { label: `与 ${cur} 比较提交`, run: act("compareWithCurrent"), icon: kMenuIcons.compare },
             { label: `合并到 ${cur}`, run: act("mergeIntoCurrent"), icon: kMenuIcons.merge },
-            { label: `将 ${cur} 变基到 ${ref}`, run: act("rebaseCurrentOnto") }
+            { label: `将 ${cur} 变基到 ${ref}`, run: act("rebaseCurrentOnto"), icon: kMenuIcons.rebase }
         );
     }
     // 目标分支弹窗选择，不限于当前分支（扩展端弹出分支列表）
@@ -1175,24 +1270,24 @@ function branchMenu(ref: string, remote: boolean): MenuItem[] {
     items.push(
         { label: "与其他分支比较…", run: act("compareWithOther"), icon: kMenuIcons.compare },
         { label: "合并到其他分支…", run: act("mergeIntoOther"), icon: kMenuIcons.merge },
-        { label: `将其他分支变基到 ${ref}…`, run: act("rebaseOtherOnto") }
+        { label: `将其他分支变基到 ${ref}…`, run: act("rebaseOtherOnto"), icon: kMenuIcons.rebase }
     );
     if (!remote) {
         items.push(
             "-",
-            { label: "Push…", run: act("push") },
-            { label: isCurrent ? "Pull" : "更新（快进到上游）", run: act("pull") },
-            { label: "重命名…", run: act("rename") }
+            { label: "Push…", run: act("push"), icon: kMenuIcons.push },
+            { label: isCurrent ? "Pull" : "更新（快进到上游）", run: act("pull"), icon: kMenuIcons.pull },
+            { label: "重命名…", run: act("rename"), icon: kMenuIcons.rename }
         );
     }
     items.push(
         "-",
-        { label: "只看此分支", run: () => setBranchFilter([ref]) },
-        { label: refs.favorites.includes(ref) ? "取消收藏" : "收藏", run: () => post({ type: "toggleFavorite", ref }) },
-        { label: "复制分支名", run: () => copy(ref) }
+        { label: "只看此分支", run: () => setBranchFilter([ref]), icon: kMenuIcons.filter },
+        { label: refs.favorites.includes(ref) ? "取消收藏" : "收藏", run: () => post({ type: "toggleFavorite", ref }), icon: kMenuIcons.star },
+        { label: "复制分支名", run: () => copy(ref), icon: kMenuIcons.copy }
     );
     if (!remote && !isCurrent) {
-        items.push("-", { label: "删除", run: act("delete"), danger: true });
+        items.push("-", { label: "删除", run: act("delete"), danger: true, icon: kMenuIcons.trash });
     }
     return items;
 }
@@ -1382,6 +1477,7 @@ function renderRows(): void {
 }
 
 function reloadLog(resetScroll: boolean): void {
+    updateClearButton();
     if (!current) {
         commits = [];
         renderRows();
@@ -1554,6 +1650,405 @@ function showAuthorMenu(): void {
     $("menu").dataset.owner = "author";
 }
 
+// ------------------------------------------------------------------ 路径过滤下拉（仓库目录树 + 模糊查找）
+
+/**
+ * 下拉里的一行：
+ * pick 为快捷项 / 最近使用 / 查找结果，点击即选中；tree 为目录树，文件点击选中、目录点击展开（右侧「选择」选中目录）；
+ * clear 为清除路径过滤；head、loading 只做展示，不能选。
+ */
+type PathRow =
+    | { kind: "head"; text: string }
+    | { kind: "loading"; depth: number }
+    | { kind: "clear" }
+    | { kind: "pick"; path: string; dir: boolean; tag?: string }
+    | { kind: "tree"; path: string; dir: boolean; depth: number };
+
+/** 最近一次路径查找的请求号，只显示最新一次的结果 */
+let pathRequestId = 0;
+/** 等扩展端回数据后再弹出下拉：auto 为聚焦 / 清空输入框时（框里有内容就不弹），force 为点图标 / 下拉按钮 */
+let pathPending: "" | "auto" | "force" = "";
+/** browse：快捷项 + 目录树；search：输入关键字后的查找结果 */
+let pathMode: "browse" | "search" = "browse";
+/** 已取到的目录下一层（"" 为根目录），每次打开下拉时重新取 */
+const pathTree = new Map<string, PathDir>();
+const pathExpanded = new Set<string>();
+let pathQuick: { current?: string; recent: PathMatch[] } = { recent: [] };
+let pathResults: PathMatch[] = [];
+let pathRows: PathRow[] = [];
+/** 键盘 / 鼠标当前高亮的行（pathRows 下标） */
+let pathActive = -1;
+
+const kPathChevron = { open: "▾", closed: "▸" };
+
+function isPathPopOpen(): boolean {
+    return !$("path-pop").classList.contains("hidden");
+}
+
+/** 焦点在路径输入框或下拉里（拖动下拉滚动条时焦点会落到下拉上） */
+function pathHasFocus(): boolean {
+    const el = document.activeElement;
+    return el === $("f-path") || !!el?.closest("#path-pop");
+}
+
+function hidePathPop(): void {
+    $("path-pop").classList.add("hidden");
+}
+
+/** 设置路径过滤（下拉、回车、右键「只看此文件的历史」共用）；follow 为 true 表示是文件，跟踪重命名 */
+function setPathFilter(path: string, follow: boolean): void {
+    const p = path.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    ($("f-path") as HTMLInputElement).value = p;
+    hidePathPop();
+    if (p) {
+        post({ type: "rememberPath", path: p });
+    }
+    if (p === filter.path && (follow && !!p) === filter.follow) {
+        return;
+    }
+    filter.path = p;
+    filter.follow = follow && !!p;
+    renderHistoryChip();
+    reloadLog(true);
+}
+
+function setupPathCombo(): void {
+    const input = $("f-path") as HTMLInputElement;
+    const list = $("path-list");
+    // 记下按下时下拉是否已打开：再次点击图标 / 下拉按钮只关闭
+    let wasOpen = false;
+    for (const id of ["f-path-pick", "f-path-btn"]) {
+        $(id).addEventListener("mousedown", (e) => {
+            wasOpen = isPathPopOpen();
+            e.preventDefault(); // 不让按钮抢走输入框焦点
+        });
+        $(id).addEventListener("click", () => {
+            if (wasOpen) {
+                hidePathPop();
+                return;
+            }
+            input.focus();
+            requestPathBrowse("force");
+        });
+    }
+    input.addEventListener("focus", () => {
+        if (!input.value.trim() && !isPathPopOpen()) {
+            requestPathBrowse("auto");
+        }
+    });
+    // 焦点离开输入框和下拉就关闭（拖动下拉滚动条时焦点落在下拉上，不关）
+    const onBlur = (e: FocusEvent) => {
+        const to = e.relatedTarget as HTMLElement | null;
+        if (!to || (to !== input && !to.closest("#path-pop"))) {
+            hidePathPop();
+        }
+    };
+    input.addEventListener("blur", onBlur);
+    list.addEventListener("blur", onBlur);
+    const search = debounce(() => {
+        if (!pathHasFocus()) {
+            return;
+        }
+        const q = input.value.trim();
+        if (q) {
+            post({ type: "searchPaths", requestId: ++pathRequestId, query: q });
+        } else {
+            requestPathBrowse("auto");
+        }
+    }, 150);
+    input.addEventListener("input", search);
+    input.addEventListener("keydown", onPathKey);
+    list.addEventListener("keydown", onPathKey);
+    // 点行时焦点留在输入框里，键盘可以接着操作
+    list.addEventListener("mousedown", (e) => {
+        if ((e.target as HTMLElement).closest(".pp-row")) {
+            e.preventDefault();
+        }
+    });
+    list.addEventListener("click", onPathPopClick);
+}
+
+function requestPathBrowse(mode: "auto" | "force"): void {
+    pathPending = pathPending === "force" ? "force" : mode;
+    post({ type: "pathOptions", reveal: historyPath() });
+}
+
+function mergePathTree(tree: Record<string, PathDir>): void {
+    for (const [dir, node] of Object.entries(tree)) {
+        pathTree.set(dir, node);
+    }
+}
+
+function onPathOptions(m: Extract<ExtensionMessage, { type: "pathOptions" }>): void {
+    const input = $("f-path") as HTMLInputElement;
+    const want = pathPending === "force" || (pathPending === "auto" && !input.value.trim());
+    pathPending = "";
+    // 期间用户可能已开始输入或点到别处
+    if (m.root !== current || !want || !pathHasFocus()) {
+        return;
+    }
+    pathTree.clear();
+    mergePathTree(m.tree);
+    pathExpanded.clear();
+    for (const dir of Object.keys(m.tree)) {
+        if (dir && dir !== m.reveal) {
+            pathExpanded.add(dir);
+        }
+    }
+    pathQuick = { current: m.current, recent: m.recent };
+    pathMode = "browse";
+    buildPathRows();
+    // 有路径过滤时高亮目录树里的它，否则高亮第一项（当前文件）
+    const at = historyPath() && m.reveal ? pathRows.findIndex((r) => r.kind === "tree" && r.path === m.reveal) : -1;
+    pathActive = at >= 0 ? at : firstPathRow();
+    showPathPop(true);
+}
+
+function buildPathRows(): void {
+    const rows: PathRow[] = [];
+    if (pathMode === "search") {
+        rows.push(...pathResults.map((m): PathRow => ({ kind: "pick", path: m.path, dir: m.dir })));
+        if (!rows.length) {
+            rows.push({ kind: "head", text: "没有匹配的已跟踪文件，回车按输入的路径过滤" });
+        }
+        pathRows = rows;
+        return;
+    }
+    const shown = new Set<string>();
+    const cur = pathQuick.current;
+    if (cur) {
+        rows.push({ kind: "pick", path: cur, dir: false, tag: "当前文件" });
+        shown.add(cur);
+        const slash = cur.lastIndexOf("/");
+        if (slash > 0) {
+            const dir = cur.slice(0, slash);
+            rows.push({ kind: "pick", path: dir, dir: true, tag: "所在目录" });
+            shown.add(dir);
+        }
+    }
+    if (historyPath()) {
+        rows.push({ kind: "clear" });
+    }
+    const recent = pathQuick.recent.filter((m) => !shown.has(m.path));
+    if (recent.length) {
+        rows.push({ kind: "head", text: "最近使用" });
+        rows.push(...recent.map((m): PathRow => ({ kind: "pick", path: m.path, dir: m.dir })));
+    }
+    rows.push({ kind: "head", text: "仓库目录" });
+    const walk = (dir: string, depth: number) => {
+        const node = pathTree.get(dir);
+        if (!node) {
+            rows.push({ kind: "loading", depth });
+            return;
+        }
+        const join = (name: string) => (dir ? `${dir}/${name}` : name);
+        for (const name of node.dirs) {
+            const p = join(name);
+            rows.push({ kind: "tree", path: p, dir: true, depth });
+            if (pathExpanded.has(p)) {
+                walk(p, depth + 1);
+            }
+        }
+        for (const name of node.files) {
+            rows.push({ kind: "tree", path: join(name), dir: false, depth });
+        }
+    };
+    const rootNode = pathTree.get("");
+    if (rootNode && !rootNode.dirs.length && !rootNode.files.length) {
+        rows.push({ kind: "head", text: "（没有已跟踪的文件）" });
+    } else {
+        walk("", 0);
+    }
+    pathRows = rows;
+}
+
+function isPathSelectable(r: PathRow | undefined): boolean {
+    return !!r && r.kind !== "head" && r.kind !== "loading";
+}
+
+function firstPathRow(): number {
+    return pathRows.findIndex(isPathSelectable);
+}
+
+function pathRowKey(r: PathRow | undefined): string {
+    return !r ? "" : r.kind === "tree" ? `t:${r.path}` : r.kind === "pick" ? `p:${r.tag ?? ""}:${r.path}` : r.kind;
+}
+
+/** 展开 / 收起后重建行，高亮停在原来那一行 */
+function refreshPathRows(): void {
+    const key = pathRowKey(pathRows[pathActive]);
+    buildPathRows();
+    const at = pathRows.findIndex((r) => pathRowKey(r) === key);
+    pathActive = at >= 0 ? at : firstPathRow();
+    renderPathPop();
+}
+
+function togglePathDir(dir: string, open = !pathExpanded.has(dir)): void {
+    if (open) {
+        pathExpanded.add(dir);
+        if (!pathTree.has(dir)) {
+            post({ type: "listDirs", dirs: [dir] });
+        }
+    } else {
+        pathExpanded.delete(dir);
+    }
+    refreshPathRows();
+}
+
+function showPathPop(center = false): void {
+    const pop = $("path-pop");
+    const rect = $("f-path").closest(".combo")!.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 380), window.innerWidth - 8);
+    pop.style.width = `${width}px`;
+    pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - width - 4))}px`;
+    pop.style.top = `${rect.bottom + 2}px`;
+    pop.style.maxHeight = `${Math.max(160, Math.min(460, window.innerHeight - rect.bottom - 8))}px`;
+    $("path-foot").textContent =
+        pathMode === "browse" ? "单击文件夹展开，点「选择」看整个目录 · ↑↓ 移动 · → 展开 · ← 收起 · 回车选中" : "↑↓ 移动 · 回车选中 · 清空输入回到目录树";
+    pop.classList.remove("hidden");
+    renderPathPop(center);
+}
+
+function renderPathPop(center = false): void {
+    const sel = historyPath();
+    const check = `<span class="pp-check" title="当前的路径过滤">${kUiIcons.check}</span>`;
+    $("path-list").innerHTML = pathRows
+        .map((r, i) => {
+            if (r.kind === "head") {
+                return `<div class="pp-head">${esc(r.text)}</div>`;
+            }
+            if (r.kind === "loading") {
+                return `<div class="pp-loading" style="--d:${r.depth}">加载中…</div>`;
+            }
+            const active = i === pathActive ? " active" : "";
+            if (r.kind === "clear") {
+                return `<div class="pp-row${active}" data-r="${i}"><span class="pp-icon">${kUiIcons.clear}</span><span class="pp-name">整个仓库（清除路径过滤）</span></div>`;
+            }
+            const on = r.path === sel;
+            const slash = r.path.lastIndexOf("/");
+            const name = r.path.slice(slash + 1);
+            if (r.kind === "tree") {
+                const open = r.dir && pathExpanded.has(r.path);
+                const twisty = `<span class="twisty">${r.dir ? (open ? kPathChevron.open : kPathChevron.closed) : ""}</span>`;
+                const icon = r.dir ? (open ? kUiIcons.folderOpen : kUiIcons.folder) : kUiIcons.open;
+                const pick = r.dir ? `<button class="pp-pick" data-pick="${i}" title="查看 ${esc(r.path)} 整个目录的历史">选择</button>` : "";
+                return (
+                    `<div class="pp-row tree${active}${on ? " sel" : ""}" data-r="${i}" style="--d:${r.depth}" title="${esc(r.path)}">` +
+                    `${twisty}<span class="pp-icon">${icon}</span><span class="pp-name">${esc(name)}</span>${on ? check : ""}${pick}</div>`
+                );
+            }
+            const dir = slash >= 0 ? r.path.slice(0, slash) : "";
+            return (
+                `<div class="pp-row${active}${on ? " sel" : ""}" data-r="${i}" title="${esc(r.path)}">` +
+                (r.tag ? `<span class="pp-tag">${esc(r.tag)}</span>` : "") +
+                `<span class="pp-icon">${r.dir ? kUiIcons.folder : kUiIcons.open}</span>` +
+                `<span class="pp-name">${esc(name)}${r.dir ? "/" : ""}</span>` +
+                (dir ? `<span class="pp-dir">${esc(dir)}</span>` : "") +
+                (on ? check : "") +
+                `</div>`
+            );
+        })
+        .join("");
+    $("path-list").querySelector(".pp-row.active")?.scrollIntoView({ block: center ? "center" : "nearest" });
+}
+
+function movePathActive(delta: 1 | -1): void {
+    const n = pathRows.length;
+    for (let k = 1; k <= n; k++) {
+        const i = (pathActive + delta * k + n * 2) % n;
+        if (isPathSelectable(pathRows[i])) {
+            pathActive = i;
+            break;
+        }
+    }
+    renderPathPop();
+}
+
+function choosePathRow(i: number): void {
+    const r = pathRows[i];
+    if (r?.kind === "clear") {
+        setPathFilter("", false);
+    } else if (r?.kind === "pick" || r?.kind === "tree") {
+        setPathFilter(r.path, !r.dir);
+    }
+}
+
+function onPathPopClick(e: MouseEvent): void {
+    const t = e.target as HTMLElement;
+    const pick = t.closest<HTMLElement>("[data-pick]");
+    if (pick) {
+        choosePathRow(Number(pick.dataset.pick));
+        return;
+    }
+    const row = t.closest<HTMLElement>(".pp-row[data-r]");
+    if (!row) {
+        return;
+    }
+    const i = Number(row.dataset.r);
+    const r = pathRows[i];
+    pathActive = i;
+    if (r.kind === "tree" && r.dir) {
+        togglePathDir(r.path);
+        return;
+    }
+    choosePathRow(i);
+}
+
+function onPathKey(e: KeyboardEvent): void {
+    const input = $("f-path") as HTMLInputElement;
+    const open = isPathPopOpen();
+    if (e.key === "Escape") {
+        if (open) {
+            e.preventDefault();
+            hidePathPop();
+            input.focus();
+        }
+        return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (open) {
+            movePathActive(e.key === "ArrowDown" ? 1 : -1);
+        } else if (input.value.trim()) {
+            post({ type: "searchPaths", requestId: ++pathRequestId, query: input.value.trim() });
+        } else {
+            requestPathBrowse("force");
+        }
+        return;
+    }
+    const r = open ? pathRows[pathActive] : undefined;
+    // 目录树里 → 展开 / 进入第一个子项，← 收起 / 回到上层目录
+    if (r?.kind === "tree" && pathMode === "browse" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+        e.preventDefault();
+        if (e.key === "ArrowRight") {
+            if (r.dir && !pathExpanded.has(r.path)) {
+                togglePathDir(r.path, true);
+            } else if (r.dir) {
+                movePathActive(1);
+            }
+        } else if (r.dir && pathExpanded.has(r.path)) {
+            togglePathDir(r.path, false);
+        } else {
+            const parent = r.path.slice(0, Math.max(0, r.path.lastIndexOf("/")));
+            const at = parent ? pathRows.findIndex((x) => x.kind === "tree" && x.path === parent) : -1;
+            if (at >= 0) {
+                pathActive = at;
+                renderPathPop();
+            }
+        }
+        return;
+    }
+    if (e.key === "Enter") {
+        e.preventDefault();
+        if (isPathSelectable(r)) {
+            choosePathRow(pathActive);
+        } else {
+            // 没选下拉项：按输入的内容过滤（不确定是文件还是目录，不跟踪重命名）
+            setPathFilter(input.value, false);
+        }
+    }
+}
+
 function select(hashes: string[]): void {
     if (selectedStash) {
         selectedStash = undefined;
@@ -1649,9 +2144,9 @@ function onRowContext(e: MouseEvent): void {
     }
     const act = (action: CommitAction) => () => post({ type: "commitAction", action, hash: c.hash, subject: c.subject });
     const items: MenuItem[] = [
-        { label: "复制提交哈希", run: () => copy(c.hash) },
-        { label: "复制提交信息", run: () => copy(c.subject) },
-        { label: "在浏览器中查看", run: act("openInBrowser") },
+        { label: "复制提交哈希", run: () => copy(c.hash), icon: kMenuIcons.copy },
+        { label: "复制提交信息", run: () => copy(c.subject), icon: kMenuIcons.copy },
+        { label: "在浏览器中查看", run: act("openInBrowser"), icon: kMenuIcons.browser },
         "-",
         ...(filter.follow && historyPath()
             ? ([
@@ -1665,20 +2160,20 @@ function onRowContext(e: MouseEvent): void {
                   "-",
               ] as MenuItem[])
             : []),
-        { label: "从此提交新建分支…", run: act("newBranch") },
-        { label: "新建标签…", run: act("newTag") },
-        { label: "检出此提交（游离 HEAD）", run: act("checkoutRevision") },
+        { label: "从此提交新建分支…", run: act("newBranch"), icon: kMenuIcons.newBranch },
+        { label: "新建标签…", run: act("newTag"), icon: kMenuIcons.tag },
+        { label: "检出此提交（游离 HEAD）", run: act("checkoutRevision"), icon: kMenuIcons.head },
         "-",
         ...mergeItems(c),
         { label: "Cherry-pick 到当前分支", run: act("cherryPick"), icon: kMenuIcons.cherryPick },
         { label: "Revert", run: act("revert"), icon: kMenuIcons.revert },
         // 根提交、合并提交、不在当前分支上的提交由扩展端按真实提交校验并提示
-        { label: "撤销提交（保留改动）…", run: act("undoCommit") },
+        { label: "撤销提交（保留改动）…", run: act("undoCommit"), icon: kMenuIcons.undoCommit },
         // 压缩：Ctrl 选中两个提交时压缩两者之间（含两端）的提交，否则从这个提交压缩到 HEAD
         selected.length === 2 && selected.includes(c.hash) && !selected.includes(kUncommitted)
-            ? { label: "压缩选中范围的提交…", run: () => post({ type: "squashCommits", oldest: selected[1], newest: selected[0] }) }
-            : { label: "从这里压缩到 HEAD…", run: () => post({ type: "squashCommits", oldest: c.hash }) },
-        { label: `将 ${refs?.headBranch ?? "HEAD"} 重置到这里…`, run: act("resetCurrent"), danger: true },
+            ? { label: "压缩选中范围的提交…", run: () => post({ type: "squashCommits", oldest: selected[1], newest: selected[0] }), icon: kMenuIcons.squash }
+            : { label: "从这里压缩到 HEAD…", run: () => post({ type: "squashCommits", oldest: c.hash }), icon: kMenuIcons.squash },
+        { label: `将 ${refs?.headBranch ?? "HEAD"} 重置到这里…`, run: act("resetCurrent"), danger: true, icon: kMenuIcons.reset },
     ];
     showMenu(e.clientX, e.clientY, items);
 }
@@ -2026,7 +2521,7 @@ function renderInlineDiff(el: HTMLElement, d: DetailsPayload, f: ChangedFile): v
     const short = (h: string) => (h === kEmptyTree ? "（无）" : `<a data-goto="${h}">${h.slice(0, 8)}</a>`);
     const name = f.path.slice(f.path.lastIndexOf("/") + 1);
     const stats = diff && !diff.binary && !diff.tooLarge && !diff.error ? diffStats(diff) : undefined;
-    const openLink = `<a data-open-diff title="在编辑器里打开完整 diff（双击提交或按 Enter 也可以）">在编辑器中打开</a>`;
+    const openLink = `<a class="diff-act" data-open-diff title="在编辑器里打开完整 diff（双击提交或按 Enter 也可以）">${kUiIcons.openEditor}<span>编辑器打开</span></a>`;
     const header =
         `<div class="diff-header">` +
         `<span class="diff-title s-${f.status}" title="${esc(f.path)}${f.oldPath ? "\n← " + esc(f.oldPath) : ""}">` +
@@ -2037,12 +2532,12 @@ function renderInlineDiff(el: HTMLElement, d: DetailsPayload, f: ChangedFile): v
         `</span><span class="diff-actions">` +
         (wholeFile
             ? ""
-            : `<span class="files-mode" title="对比方式"><a data-diff-mode="split" class="${ui.diffMode === "split" ? "active" : ""}">并排</a>` +
-              `<a data-diff-mode="unified" class="${ui.diffMode === "unified" ? "active" : ""}">合并</a></span>`) +
-        `<span class="files-mode"><a data-diff-wrap class="${ui.diffWrap ? "active" : ""}" title="${ui.diffWrap ? "长行自动换行（点击改为横向滚动）" : "长行不换行，横向滚动（Shift + 滚轮）；点击改为自动换行"}">换行</a></span>` +
-        `<a data-diff-expand-all title="${diffExpandAll ? "只显示改动处附近的行" : "显示整个文件"}">${diffExpandAll ? "折叠未改动" : "展开全部"}</a>` +
+            : `<span class="files-mode" title="对比方式"><a data-diff-mode="split" class="${ui.diffMode === "split" ? "active" : ""}" title="并排对比">${kUiIcons.split}<span>并排</span></a>` +
+              `<a data-diff-mode="unified" class="${ui.diffMode === "unified" ? "active" : ""}" title="合并对比">${kUiIcons.unified}<span>合并</span></a></span>`) +
+        `<span class="files-mode"><a data-diff-wrap class="${ui.diffWrap ? "active" : ""}" title="${ui.diffWrap ? "长行自动换行（点击改为横向滚动）" : "长行不换行，横向滚动（Shift + 滚轮）；点击改为自动换行"}">${kUiIcons.wrap}<span>换行</span></a></span>` +
+        `<a class="diff-act" data-diff-expand-all title="${diffExpandAll ? "只显示改动处附近的行" : "显示整个文件"}">${diffExpandAll ? kUiIcons.collapse : kUiIcons.expand}<span>${diffExpandAll ? "折叠" : "展开"}</span></a>` +
         openLink +
-        (d.files.length > 1 ? `<a data-toggle-files title="列出这次${d.hashes.length === 2 ? "比较" : "提交"}改动的全部文件">全部 ${d.files.length} 个文件</a>` : "") +
+        (d.files.length > 1 ? `<a class="diff-act" data-toggle-files title="列出这次${d.hashes.length === 2 ? "比较" : "提交"}改动的全部文件">${kUiIcons.files}<span>${d.files.length} 个文件</span></a>` : "") +
         `</span></div>`;
 
     let body: string;
@@ -2170,7 +2665,7 @@ function renderDetails(): void {
         const allDone = !unresolved.length;
         lines.push(
             `<div class="conflict-group${allDone ? " all-done" : ""}">` +
-                `<div class="cg-head"><span class="cg-icon">${allDone ? "✓" : "⚠"}</span><b>冲突</b>` +
+                `<div class="cg-head"><span class="cg-icon">${allDone ? kUiIcons.checkCircle : kUiIcons.warn}</span><b>冲突</b>` +
                 `<span class="cg-progress">已解决 ${conflictFiles.length - unresolved.length}/${conflictFiles.length}</span>` +
                 (allDone
                     ? `<span class="dim">${refs?.operation ? "全部解决，可以点顶部的「继续」" : "全部解决"}</span>`
@@ -2197,7 +2692,7 @@ function renderDetails(): void {
             for (const dir of [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
                 const collapsed = collapsedDirs.has(dir.path);
                 const dirCheck = d.to === kWorkingTree ? checkHtml(checkState(dirFiles(d, dir.path)), "data-check", "勾选 / 取消勾选此目录下的全部文件") : "";
-                lines.push(`<div class="f-item dir" data-dir="${esc(dir.path)}" style="padding-left:${6 + depth * 14}px">${dirCheck}<span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="f-name">${esc(dir.name)}</span></div>`);
+                lines.push(`<div class="f-item dir" data-dir="${esc(dir.path)}" style="padding-left:${6 + depth * 14}px">${dirCheck}<span class="twisty">${collapsed ? "▸" : "▾"}</span><span class="f-dir-icon">${collapsed ? kUiIcons.folder : kUiIcons.folderOpen}</span><span class="f-name">${esc(dir.name)}</span></div>`);
                 if (!collapsed) {
                     walk(dir, depth + 1);
                 }
@@ -2376,7 +2871,7 @@ function updateCommitButton(): void {
         return;
     }
     const n = pickedTargets().length;
-    btn.textContent = n ? `提交 (${n})…` : "提交…";
+    btn.innerHTML = `${kUiIcons.check}<span>${n ? `提交 (${n})…` : "提交…"}</span>`;
     btn.classList.toggle("primary", n > 0);
     btn.title = n
         ? `暂存勾选的 ${n} 个文件，然后在源代码管理里填写提交信息`
@@ -2386,11 +2881,11 @@ function updateCommitButton(): void {
 /** 未提交的改动：标题栏里固定显示的批量操作按钮，作用于勾选的文件，没勾选时置灰 */
 type PickAct = "stage" | "unstage" | "stash" | "rollback";
 
-const kPickActs: [PickAct, string, string][] = [
-    ["stage", "暂存", "把勾选文件的最新改动加入暂存区"],
-    ["unstage", "取消暂存", "把勾选的文件移出暂存区，改动保留在工作区"],
-    ["stash", "Stash…", "只把勾选的文件存入 stash"],
-    ["rollback", "回滚…", "丢弃勾选文件的改动，恢复到 HEAD（会先确认）"],
+const kPickActs: [PickAct, string, string, string][] = [
+    ["stage", "暂存", "把勾选文件的最新改动加入暂存区", kUiIcons.stage],
+    ["unstage", "取消暂存", "把勾选的文件移出暂存区，改动保留在工作区", kUiIcons.unstage],
+    ["stash", "Stash…", "只把勾选的文件存入 stash", kTreeIcons.stash],
+    ["rollback", "回滚…", "丢弃勾选文件的改动，恢复到 HEAD（会先确认）", kUiIcons.rollback],
 ];
 
 function pickedTargets(): ChangedFile[] {
@@ -2401,7 +2896,7 @@ function pickedTargets(): ChangedFile[] {
 function pickActsHtml(): string {
     return (
         `<span class="pick-acts">` +
-        kPickActs.map(([act, text]) => `<button class="text-btn${act === "rollback" ? " danger" : ""}" data-pick-act="${act}" disabled>${text}</button>`).join("") +
+        kPickActs.map(([act, text, , icon]) => `<button class="text-btn${act === "rollback" ? " danger" : ""}" data-pick-act="${act}" disabled>${icon}<span>${text}</span></button>`).join("") +
         `</span>`
     );
 }
@@ -2516,10 +3011,10 @@ function syncPickedDom(): void {
 type FileAct = "open" | "rollback" | "stage" | "unstage";
 
 const kFileActIcons: Record<FileAct, string> = {
-    open: kTreeIcon(`<path d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"/><path d="M9 2.5V6h3.5"/>`),
-    rollback: kTreeIcon(`<path d="M3.5 6.5H10a3 3 0 0 1 0 6H7"/><path d="M6 3.5 3 6.5l3 3"/>`),
-    stage: kTreeIcon(`<path d="M8 3.5v9M3.5 8h9"/>`),
-    unstage: kTreeIcon(`<path d="M3.5 8h9"/>`),
+    open: kUiIcons.open,
+    rollback: kUiIcons.rollback,
+    stage: kUiIcons.stage,
+    unstage: kUiIcons.unstage,
 };
 
 /** 悬停按钮作用的文件：这一行在多选里时是全部选中的文件，否则只是这一行（与右键菜单一致） */
@@ -2610,17 +3105,18 @@ function workingFilesMenu(files: ChangedFile[], what: string, dirs?: string[]): 
     const untracked = files.filter((f) => f.untracked).length;
     return [
         // 全部已暂存时「暂存」置灰；暂存区里没有这些文件的任何内容时「取消暂存」置灰（暂存后又改过的也能取消）
-        { label: `暂存${what}`, run: () => postFilesAction("stage", files), disabled: files.every((f) => f.staged === "full") },
-        { label: `取消暂存${what}`, run: () => postFilesAction("unstage", files), disabled: !files.some((f) => f.staged) },
-        { label: `提交${what}…`, run: () => postFilesAction("commit", files) },
-        { label: `Stash ${what}…`, run: () => postFilesAction("stash", files) },
+        { label: `暂存${what}`, run: () => postFilesAction("stage", files), disabled: files.every((f) => f.staged === "full"), icon: kMenuIcons.stage },
+        { label: `取消暂存${what}`, run: () => postFilesAction("unstage", files), disabled: !files.some((f) => f.staged), icon: kMenuIcons.unstage },
+        { label: `提交${what}…`, run: () => postFilesAction("commit", files), icon: kMenuIcons.commit },
+        { label: `Stash ${what}…`, run: () => postFilesAction("stash", files), icon: kMenuIcons.stash },
         {
             label: untracked && untracked < files.length ? `加入 .gitignore（其中 ${untracked} 个未跟踪文件）` : "加入 .gitignore",
             run: () => postFilesAction("ignore", files, dirs),
             disabled: !untracked,
+            icon: kMenuIcons.ignore,
         },
         "-",
-        { label: `回滚${what}…`, run: () => postFilesAction("rollback", files), danger: true },
+        { label: `回滚${what}…`, run: () => postFilesAction("rollback", files), danger: true, icon: kMenuIcons.rollback },
     ];
 }
 
@@ -2831,7 +3327,7 @@ function onDetailsContext(e: MouseEvent): void {
         const dir = dirEl.dataset.dir!;
         const files = dirFiles(details, dir);
         if (files.length) {
-            showMenu(e.clientX, e.clientY, [...workingFilesMenu(files, `此目录下的 ${files.length} 个文件`, [dir]), "-", { label: "复制相对路径", run: () => copy(dir) }]);
+            showMenu(e.clientX, e.clientY, [...workingFilesMenu(files, `此目录下的 ${files.length} 个文件`, [dir]), "-", { label: "复制相对路径", run: () => copy(dir), icon: kMenuIcons.copy }]);
         }
         return;
     }
@@ -2851,20 +3347,20 @@ function onDetailsContext(e: MouseEvent): void {
         const sides = kConflictSides[refs?.operation?.kind ?? "merge"];
         const mergeable = file.conflict.kind === "bothModified" || file.conflict.kind === "bothAdded";
         showMenu(e.clientX, e.clientY, [
-            { label: mergeable ? "合并…（三栏）" : "解决冲突…", run: () => post({ type: "openConflict", path: file.path }) },
-            { label: `用${sides.mine}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "mine" }) },
-            { label: `用${sides.theirs}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "theirs" }) },
-            { label: "标记为已解决（已手动改好）", run: () => post({ type: "markResolved", path: file.path }) },
+            { label: mergeable ? "合并…（三栏）" : "解决冲突…", run: () => post({ type: "openConflict", path: file.path }), icon: kMenuIcons.merge },
+            { label: `用${sides.mine}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "mine" }), icon: kMenuIcons.checkout },
+            { label: `用${sides.theirs}的版本`, run: () => post({ type: "resolveConflicts", paths: [file.path], side: "theirs" }), icon: kMenuIcons.pull },
+            { label: "标记为已解决（已手动改好）", run: () => post({ type: "markResolved", path: file.path }), icon: kMenuIcons.commit },
             "-",
-            { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: file.path }) },
-            { label: "复制相对路径", run: () => copy(file.path) },
+            { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: file.path }), icon: kMenuIcons.open },
+            { label: "复制相对路径", run: () => copy(file.path), icon: kMenuIcons.copy },
         ]);
         return;
     }
     showMenu(e.clientX, e.clientY, [
         ...working,
-        { label: "显示差异", run: () => post({ type: "openDiff", from: d.from, to: d.to, file }) },
-        { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: workingPathOf(file, d) }), disabled: file.status === "D" },
+        { label: "显示差异", run: () => post({ type: "openDiff", from: d.from, to: d.to, file }), icon: kMenuIcons.diff },
+        { label: "打开工作区中的文件", run: () => post({ type: "openWorkingFile", path: workingPathOf(file, d) }), disabled: file.status === "D", icon: kMenuIcons.open },
         {
             label: "与本地版本比较",
             run: () => post({ type: "compareWithWorking", ref: file.rightRef ?? d.to, path: file.path, workingPath: workingPathOf(file, d) }),
@@ -2878,13 +3374,8 @@ function onDetailsContext(e: MouseEvent): void {
             icon: kMenuIcons.compare,
         },
         "-",
-        { label: "只看此文件的历史", run: () => {
-            filter.path = file.path;
-            filter.follow = true;
-            syncFilterInputs();
-            reloadLog(true);
-        } },
-        { label: "复制相对路径", run: () => copy(file.path) },
+        { label: "只看此文件的历史", run: () => setPathFilter(file.path, true), icon: kMenuIcons.history },
+        { label: "复制相对路径", run: () => copy(file.path), icon: kMenuIcons.copy },
     ]);
 }
 
@@ -3055,6 +3546,26 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             return;
         case "filterBranches":
             setBranchFilter(m.branches);
+            return;
+        case "pathOptions":
+            onPathOptions(m);
+            return;
+        case "pathTree":
+            if (m.root === current) {
+                mergePathTree(m.tree);
+                if (isPathPopOpen() && pathMode === "browse") {
+                    refreshPathRows();
+                }
+            }
+            return;
+        case "pathResults":
+            if (m.root === current && m.requestId === pathRequestId && pathHasFocus() && ($("f-path") as HTMLInputElement).value.trim()) {
+                pathMode = "search";
+                pathResults = m.items;
+                buildPathRows();
+                pathActive = firstPathRow();
+                showPathPop();
+            }
             return;
         case "compareBranches":
             compareBranchFiles(m.ref, m.base, m.mode);
