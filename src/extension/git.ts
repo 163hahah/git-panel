@@ -302,7 +302,8 @@ export class Git {
 
     /** 工作区和暂存区中有改动的文件数（含未跟踪；未跟踪目录按一项计） */
     async countUncommitted(root: string): Promise<number> {
-        const out = await this.exec(root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
+        // 未跟踪的目录要展开到文件（all），与「未提交的改动」文件列表（ls-files --others）的计数一致；normal 会把整个目录算成 1 个
+        const out = await this.exec(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
         const parts = out.split("\0");
         let count = 0;
         for (let i = 0; i < parts.length; i++) {
