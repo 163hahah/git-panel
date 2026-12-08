@@ -483,6 +483,77 @@ button:disabled {
     color: var(--vscode-errorForeground);
 }
 
+/* 工具栏「分支：…」：可点击弹出分支下拉，带 ▾，外观与作者 / 路径下拉一致 */
+.branch-chip {
+    cursor: pointer;
+    padding-right: 6px;
+    outline: none;
+}
+
+.branch-chip:hover {
+    color: var(--vscode-foreground);
+    background: var(--vscode-toolbar-hoverBackground, var(--hover));
+}
+
+.branch-chip:focus-visible {
+    border-color: var(--vscode-focusBorder);
+}
+
+.chip-caret {
+    flex-shrink: 0;
+    display: inline-flex;
+    margin-left: -2px;
+}
+
+.chip-caret svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* 分支下拉：顶部搜索框，下面按「全部 / HEAD / 收藏 / 本地 / 远程（搜索时加标签）」分组 */
+.bp-search {
+    display: flex;
+    margin: 6px 6px 2px;
+}
+
+.bp-search > input {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    background: var(--vscode-input-background);
+    color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, transparent);
+    border-radius: 2px;
+    font: inherit;
+    outline: none;
+}
+
+.bp-search > input:focus {
+    border-color: var(--vscode-focusBorder);
+}
+
+.branch-pop .bp-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.branch-pop .pp-icon.bp-current {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.bp-star {
+    flex: none;
+    display: inline-flex;
+    color: var(--vscode-charts-yellow, #e2c08d);
+}
+
+.bp-star svg {
+    width: 12px;
+    height: 12px;
+}
+
 .progress {
     height: 2px;
     flex-shrink: 0;

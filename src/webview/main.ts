@@ -250,6 +250,8 @@ const kUiIcons = {
     warn: kTreeIcon(`<path d="M8 2.5 13.8 13H2.2z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.4" r=".6" fill="currentColor" stroke="none"/>`),
     checkCircle: kTreeIcon(`<circle cx="8" cy="8" r="5.5"/><path d="M5.4 8.2 7.2 10l3.5-3.7"/>`),
     check: kTreeIcon(`<path d="M3.2 8.4 6.4 11.6 12.8 4.8"/>`),
+    /** 下拉箭头（与作者、路径框的下拉按钮同一个形状） */
+    caret: `<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     stage: kTreeIcon(`<path d="M8 3.5v9M3.5 8h9"/>`),
     unstage: kTreeIcon(`<path d="M3.5 8h9"/>`),
     open: kTreeIcon(`<path d="M9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V6z"/><path d="M9 2.5V6h3.5"/>`),
@@ -356,7 +358,7 @@ function buildShell(): void {
     <span class="input-icon">${kUiIcons.search}</span>
     <input id="f-text" type="search" placeholder="提交信息 / 哈希" spellcheck="false">
   </span>
-  <span id="f-branch" class="chip" title="点击左侧分支进行过滤，Ctrl 点击可多选"></span>
+  <span id="f-branch" class="chip branch-chip" role="button" tabindex="0" aria-haspopup="listbox"></span>
   <span class="combo input-wrap">
     <span class="input-icon">${kUiIcons.user}</span>
     <input id="f-author" type="search" placeholder="作者" list="authors" spellcheck="false">
@@ -396,6 +398,14 @@ function buildShell(): void {
 </div>
 <div id="menu" class="menu hidden"></div>
 <div id="path-pop" class="path-pop hidden"><div id="path-list" class="pp-list" tabindex="-1"></div><div id="path-foot" class="pp-foot"></div></div>
+<div id="branch-pop" class="path-pop branch-pop hidden">
+  <span class="input-wrap bp-search">
+    <span class="input-icon">${kUiIcons.search}</span>
+    <input id="bp-input" type="search" placeholder="搜索分支 / 标签" spellcheck="false" autocomplete="off">
+  </span>
+  <div id="branch-list" class="pp-list" tabindex="-1" role="listbox"></div>
+  <div class="pp-foot">单击只看此分支 · Ctrl 点击多选 · ↑↓ 移动 · 回车选中 · Ctrl+回车 多选</div>
+</div>
 <div id="toast" class="toast"></div>`;
 
     applyPaneWidths();
@@ -463,17 +473,7 @@ function buildShell(): void {
             reloadLog(true);
         }
     });
-    $("f-branch").addEventListener("click", (e) => {
-        const el = e.target as HTMLElement;
-        if (el.classList.contains("chip-x")) {
-            setBranchFilter([]);
-        } else if ((el.dataset.chipAct === "push" || el.dataset.chipAct === "pull") && e.detail <= 1) {
-            const track = trackFilterInfo();
-            if (track) {
-                post({ type: "branchAction", action: el.dataset.chipAct, ref: track.branch, remote: false });
-            }
-        }
-    });
+    setupBranchPop();
 
     $("op-banner").addEventListener("click", (e) => {
         const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-op]");
@@ -526,6 +526,9 @@ function buildShell(): void {
         }
         if (!t.closest("#path-pop") && !t.closest(".path-combo")) {
             hidePathPop();
+        }
+        if (!t.closest("#branch-pop") && !t.closest("#f-branch")) {
+            hideBranchPop();
         }
     });
     document.addEventListener("keydown", (e) => {
@@ -689,35 +692,312 @@ function renderBanner(): void {
     el.classList.remove("hidden");
 }
 
+/**
+ * 工具栏的分支过滤标签：点击弹出分支下拉（与左侧分支树是同一个过滤条件）；有过滤时末尾的 × 清除。
+ * 「待推送 / 待拉取」「比较提交」这两种特殊过滤保持原样（带 Push / Pull），点文字同样弹出下拉换分支。
+ */
 function renderBranchChip(): void {
     const chip = $("f-branch");
+    const caret = `<span class="chip-caret">${kUiIcons.caret}</span>`;
+    const pickHint = "点击选择分支；也可以在左侧分支树里点选，Ctrl 点击多选";
     if (filter.branches.length === 0) {
-        chip.innerHTML = "分支：全部";
-        chip.title = "点击左侧分支进行过滤，Ctrl 点击可多选";
+        chip.innerHTML = `<span class="chip-text">分支：全部</span>${caret}`;
+        chip.title = pickHint;
         chip.classList.remove("active");
         return;
     }
     chip.classList.add("active");
+    const clear = `<span class="chip-x" title="清除分支过滤">×</span>`;
     const track = trackFilterInfo();
     if (track) {
         const push = track.kind === "push";
         chip.innerHTML =
             `<span class="chip-text">${push ? "待推送" : "待拉取"}：${esc(track.branch)}（${track.count}）</span>` +
+            caret +
             (track.count > 0
                 ? push
                     ? `<span class="chip-act" data-chip-act="push" title="Push ${esc(track.branch)}">Push</span>`
                     : `<span class="chip-act" data-chip-act="pull" title="${esc(pullChipTitle(track.branch))}">Pull</span>`
                 : "") +
-            `<span class="chip-x" title="清除分支过滤">×</span>`;
-        chip.title = `${push ? "本地有、上游还没有的提交" : "上游有、本地还没有的提交"}\n${filter.branches[0]}`;
+            clear;
+        chip.title = `${push ? "本地有、上游还没有的提交" : "上游有、本地还没有的提交"}\n${filter.branches[0]}\n${pickHint}`;
     } else if (filter.branches.length === 1 && filter.branches[0].includes("...")) {
         // 「比较提交」：两边各自独有的提交
         const [left, right] = filter.branches[0].split("...");
-        chip.innerHTML = `<span class="chip-text">比较提交：${esc(right)} ⇄ ${esc(left)}</span><span class="chip-x" title="清除分支过滤">×</span>`;
-        chip.title = `${right} 和 ${left} 各自独有的提交\n${filter.branches[0]}`;
+        chip.innerHTML = `<span class="chip-text">比较提交：${esc(right)} ⇄ ${esc(left)}</span>${caret}${clear}`;
+        chip.title = `${right} 和 ${left} 各自独有的提交\n${filter.branches[0]}\n${pickHint}`;
     } else {
-        chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span><span class="chip-x" title="清除分支过滤">×</span>`;
-        chip.title = filter.branches.join("\n");
+        chip.innerHTML = `<span class="chip-text">分支：${esc(filter.branches.join(", "))}</span>${caret}${clear}`;
+        chip.title = `${filter.branches.join("\n")}\n${pickHint}`;
+    }
+}
+
+// ------------------------------------------------------------------ 分支过滤下拉（工具栏「分支：…」）
+
+/** all 为「全部分支」；ref 为可选的分支 / 标签 / HEAD；head 为分组标题，只做展示 */
+type BranchRow =
+    | { kind: "head"; text: string }
+    | { kind: "all" }
+    | { kind: "ref"; ref: string; label: string; icon: string; current?: boolean; fav?: boolean };
+
+/** 每组最多列出的条数，远程分支、标签很多时避免一次渲染太多；更多的靠搜索 */
+const kBranchGroupLimit = 300;
+let branchRows: BranchRow[] = [];
+/** 键盘 / 鼠标当前高亮的行（branchRows 下标） */
+let branchActive = -1;
+
+function isBranchPopOpen(): boolean {
+    return !$("branch-pop").classList.contains("hidden");
+}
+
+function hideBranchPop(): void {
+    $("branch-pop").classList.add("hidden");
+}
+
+function setupBranchPop(): void {
+    const chip = $("f-branch");
+    const input = $("bp-input") as HTMLInputElement;
+    const list = $("branch-list");
+    // 记下按下时下拉是否已打开：再次点击标签只关闭
+    let wasOpen = false;
+    chip.addEventListener("mousedown", (e) => {
+        wasOpen = isBranchPopOpen();
+        if ((e.target as HTMLElement).closest(".chip-x, .chip-act")) {
+            e.preventDefault();
+        }
+    });
+    chip.addEventListener("click", (e) => {
+        const el = e.target as HTMLElement;
+        if (el.classList.contains("chip-x")) {
+            hideBranchPop();
+            setBranchFilter([]);
+            return;
+        }
+        if (el.dataset.chipAct === "push" || el.dataset.chipAct === "pull") {
+            const track = trackFilterInfo();
+            if (track && e.detail <= 1) {
+                post({ type: "branchAction", action: el.dataset.chipAct, ref: track.branch, remote: false });
+            }
+            return;
+        }
+        if (wasOpen) {
+            hideBranchPop();
+        } else {
+            showBranchPop();
+        }
+    });
+    chip.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
+            e.preventDefault();
+            showBranchPop();
+        }
+    });
+    input.addEventListener("input", () => {
+        buildBranchRows();
+        branchActive = firstBranchRow();
+        renderBranchPop();
+    });
+    input.addEventListener("keydown", onBranchPopKey);
+    // 焦点离开搜索框和下拉就关闭（拖动下拉滚动条时焦点落在下拉上，不关）
+    const onBlur = (e: FocusEvent) => {
+        const to = e.relatedTarget as HTMLElement | null;
+        if (!to || !to.closest("#branch-pop")) {
+            hideBranchPop();
+        }
+    };
+    input.addEventListener("blur", onBlur);
+    list.addEventListener("blur", onBlur);
+    // 点行时焦点留在搜索框里，键盘可以接着操作
+    list.addEventListener("mousedown", (e) => {
+        if ((e.target as HTMLElement).closest(".pp-row")) {
+            e.preventDefault();
+        }
+    });
+    list.addEventListener("click", (e) => {
+        const row = (e.target as HTMLElement).closest<HTMLElement>(".pp-row[data-r]");
+        if (row) {
+            branchActive = Number(row.dataset.r);
+            chooseBranchRow(branchActive, e.ctrlKey || e.metaKey);
+        }
+    });
+}
+
+function showBranchPop(): void {
+    hideMenu();
+    hidePathPop();
+    const input = $("bp-input") as HTMLInputElement;
+    input.value = "";
+    buildBranchRows();
+    // 高亮当前过滤的第一个分支，没有过滤时高亮「全部分支」
+    const at = filter.branches.length ? branchRows.findIndex((r) => r.kind === "ref" && r.ref === filter.branches[0]) : -1;
+    branchActive = at >= 0 ? at : firstBranchRow();
+    const pop = $("branch-pop");
+    const rect = $("f-branch").getBoundingClientRect();
+    const width = Math.min(340, window.innerWidth - 8);
+    pop.style.width = `${width}px`;
+    pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - width - 4))}px`;
+    pop.style.top = `${rect.bottom + 2}px`;
+    pop.style.maxHeight = `${Math.max(180, Math.min(480, window.innerHeight - rect.bottom - 8))}px`;
+    pop.classList.remove("hidden");
+    renderBranchPop(true);
+    input.focus();
+}
+
+function buildBranchRows(): void {
+    const rows: BranchRow[] = [];
+    if (!refs) {
+        branchRows = [{ kind: "head", text: "加载中…" }];
+        return;
+    }
+    const r = refs;
+    const q = ($("bp-input") as HTMLInputElement).value.trim().toLowerCase();
+    const match = (name: string) => !q || name.toLowerCase().includes(q);
+    const fav = new Set(r.favorites);
+    const group = (title: string, items: BranchRow[]) => {
+        if (!items.length) {
+            return;
+        }
+        rows.push({ kind: "head", text: title });
+        rows.push(...items.slice(0, kBranchGroupLimit));
+        if (items.length > kBranchGroupLimit) {
+            rows.push({ kind: "head", text: `…还有 ${items.length - kBranchGroupLimit} 个，输入关键字缩小范围` });
+        }
+    };
+    const localRow = (name: string): BranchRow => ({
+        kind: "ref",
+        ref: name,
+        label: name,
+        icon: name === r.headBranch ? kTreeIcons.current : kTreeIcons.branch,
+        current: name === r.headBranch,
+        fav: fav.has(name),
+    });
+    const remoteRow = (name: string): BranchRow => ({ kind: "ref", ref: name, label: name, icon: kTreeIcons.remote, fav: fav.has(name) });
+    if (!q) {
+        rows.push({ kind: "all" });
+    }
+    if (r.head && (match("HEAD") || (r.headBranch && match(r.headBranch)))) {
+        rows.push({ kind: "ref", ref: "HEAD", label: `HEAD（${r.headBranch ?? r.head.slice(0, 8)}）`, icon: kTreeIcons.head });
+    }
+    const localNames = new Set(r.local.map((b) => b.name));
+    const remoteNames = r.remote.map((b) => b.name).filter((n) => !n.endsWith("/HEAD"));
+    const remoteSet = new Set(remoteNames);
+    group(
+        "收藏",
+        r.favorites.filter((n) => match(n) && (localNames.has(n) || remoteSet.has(n))).map((n) => (localNames.has(n) ? localRow(n) : remoteRow(n)))
+    );
+    // 当前分支排在本地分支最前面
+    const locals = r.local.map((b) => b.name).filter(match);
+    locals.sort((a, b) => Number(b === r.headBranch) - Number(a === r.headBranch) || a.localeCompare(b));
+    group("本地分支", locals.map(localRow));
+    group("远程分支", remoteNames.filter(match).sort((a, b) => a.localeCompare(b)).map(remoteRow));
+    // 标签通常很多，只在搜索时列出
+    if (q) {
+        group(
+            "标签",
+            r.tags
+                .map((t) => t.name)
+                .filter(match)
+                .map((n): BranchRow => ({ kind: "ref", ref: n, label: n, icon: kTreeIcons.tag }))
+        );
+    }
+    if (!rows.some((x) => x.kind !== "head")) {
+        rows.push({ kind: "head", text: "没有匹配的分支或标签" });
+    }
+    branchRows = rows;
+}
+
+function firstBranchRow(): number {
+    return branchRows.findIndex((r) => r.kind !== "head");
+}
+
+function renderBranchPop(center = false): void {
+    if (!isBranchPopOpen()) {
+        return;
+    }
+    const chosen = new Set(filter.branches);
+    const check = `<span class="pp-check">${kUiIcons.check}</span>`;
+    $("branch-list").innerHTML = branchRows
+        .map((r, i) => {
+            if (r.kind === "head") {
+                return `<div class="pp-head">${esc(r.text)}</div>`;
+            }
+            const active = i === branchActive ? " active" : "";
+            if (r.kind === "all") {
+                const on = !filter.branches.length;
+                return (
+                    `<div class="pp-row${active}${on ? " sel" : ""}" data-r="${i}" role="option" aria-selected="${on}">` +
+                    `<span class="pp-icon">${kTreeIcons.all}</span><span class="pp-name">全部分支</span>${on ? check : ""}</div>`
+                );
+            }
+            const on = chosen.has(r.ref);
+            return (
+                `<div class="pp-row${active}${on ? " sel" : ""}" data-r="${i}" role="option" aria-selected="${on}" title="${esc(r.ref)}">` +
+                `<span class="pp-icon${r.current ? " bp-current" : ""}">${r.icon}</span>` +
+                `<span class="pp-name bp-name">${esc(r.label)}</span>` +
+                (r.current ? `<span class="pp-tag">当前</span>` : "") +
+                (r.fav ? `<span class="bp-star" title="已收藏">${kUiIcons.star(true)}</span>` : "") +
+                (on ? check : "") +
+                `</div>`
+            );
+        })
+        .join("");
+    $("branch-list").querySelector(".pp-row.active")?.scrollIntoView({ block: center ? "center" : "nearest" });
+}
+
+/** 单击 / 回车：只看这一个分支并关闭；Ctrl：加入或移出多选，下拉保持打开 */
+function chooseBranchRow(i: number, multi: boolean): void {
+    const r = branchRows[i];
+    if (!r || r.kind === "head") {
+        return;
+    }
+    if (r.kind === "all") {
+        hideBranchPop();
+        if (filter.branches.length) {
+            setBranchFilter([]);
+        }
+        return;
+    }
+    if (multi) {
+        // 特殊过滤（待推送、比较提交）不和普通分支混在一起多选
+        const set = new Set(filter.branches.filter((b) => !b.includes("..")));
+        if (set.has(r.ref)) {
+            set.delete(r.ref);
+        } else {
+            set.add(r.ref);
+        }
+        setBranchFilter([...set]);
+        renderBranchPop();
+        return;
+    }
+    hideBranchPop();
+    if (!(filter.branches.length === 1 && filter.branches[0] === r.ref)) {
+        setBranchFilter([r.ref]);
+    }
+}
+
+function moveBranchActive(delta: 1 | -1): void {
+    const n = branchRows.length;
+    for (let k = 1; k <= n; k++) {
+        const i = (branchActive + delta * k + n * 2) % n;
+        if (branchRows[i].kind !== "head") {
+            branchActive = i;
+            break;
+        }
+    }
+    renderBranchPop();
+}
+
+function onBranchPopKey(e: KeyboardEvent): void {
+    if (e.key === "Escape") {
+        e.preventDefault();
+        hideBranchPop();
+        $("f-branch").focus();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        moveBranchActive(e.key === "ArrowDown" ? 1 : -1);
+    } else if (e.key === "Enter") {
+        e.preventDefault();
+        chooseBranchRow(branchActive, e.ctrlKey || e.metaKey);
     }
 }
 
@@ -3618,6 +3898,7 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
                 }
                 pickAnchor = undefined;
                 refs = undefined;
+                hideBranchPop();
                 filter = emptyFilter();
                 syncFilterInputs();
                 ($("branch-search") as HTMLInputElement).value = "";
@@ -3681,6 +3962,11 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
             // 待推送 / 待拉取的数量随 refs 变化（如 Push 之后）
             renderBranchChip();
             renderBranches();
+            if (isBranchPopOpen()) {
+                buildBranchRows();
+                branchActive = Math.min(Math.max(branchActive, firstBranchRow()), branchRows.length - 1);
+                renderBranchPop();
+            }
             renderBanner();
             renderToolbar();
             reloadLog(doneTrack?.count === 0);
