@@ -2,7 +2,7 @@
   "name": "git-workbench-ws",
   "displayName": "Git 工作台",
   "description": "仿 WebStorm 操作界面风格的 Git 工具窗口：分支树、提交图、文件历史与内嵌对比，常用分支/提交操作，自动跟随当前仓库。",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "icon": "media/logo.png",
   "publisher": "ai-liangliang",
   "license": "MIT",
@@ -244,6 +244,23 @@
           "type": "boolean",
           "default": true,
           "description": "在状态栏显示当前仓库分支，点击打开分支弹窗。"
+        },
+        "gitPanel.commitMessageAI": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "copilot",
+            "lingma",
+            "gitlens"
+          ],
+          "enumDescriptions": [
+            "按 Copilot → 通义灵码 → GitLens 依次尝试，优先用上次成功的",
+            "只用 GitHub Copilot",
+            "只用通义灵码",
+            "只用 GitLens（需在 GitLens 里配置 AI 来源）"
+          ],
+          "default": "auto",
+          "description": "面板提交信息输入框的 ✨ 用哪个 AI 生成提交信息。也可以在 ✨ 按钮上右键切换。"
         }
       }
     }

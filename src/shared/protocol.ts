@@ -284,9 +284,9 @@ export type WorkingAction = "stash" | "discardAll" | "cleanUntracked" | "openScm
 /**
  * 针对「未提交的改动」里部分文件的操作：
  * rollback 回滚到 HEAD；stash 只 Stash 这些文件；ignore 加入 .gitignore（仅未跟踪文件）；
- * commit 暂存这些文件后打开源代码管理填写提交信息；stage / unstage 只暂存 / 取消暂存，不离开面板。
+ * stage / unstage 只暂存 / 取消暂存，不离开面板。提交走面板里的提交信息输入框（commitWithMessage）。
  */
-export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "commit" | "stage" | "unstage";
+export type WorkingFilesAction = "rollback" | "stash" | "ignore" | "stage" | "unstage";
 
 /** 路径模糊查找的一条结果；dir 为 true 表示目录（path 不带结尾的 /） */
 export interface PathMatch {
@@ -337,6 +337,16 @@ export type WebviewMessage =
     | { type: "workingAction"; action: WorkingAction }
     /** paths 为相对仓库根目录的路径；ignore 时 dirs 为整个加入 .gitignore 的目录 */
     | { type: "workingFilesAction"; action: WorkingFilesAction; paths: string[]; dirs?: string[] }
+    /** 面板里的提交信息有改动：同步到 VS Code 源代码管理的提交输入框 */
+    | { type: "setCommitMessage"; root: string; value: string }
+    /** 用面板里的提交信息提交：paths 为勾选的文件（为空时提交整个暂存区）；push 为 true 时提交后推送（回 commitDone） */
+    | { type: "commitWithMessage"; paths: string[]; message: string; push: boolean }
+    /** 用 AI（Copilot / 通义灵码 / GitLens）生成提交信息：先暂存勾选的 paths，结果写进源代码管理输入框并回 commitMessage（前后各回一次 commitGenerating） */
+    | { type: "generateCommitMessage"; paths: string[] }
+    /** ✨ 右键：选择用哪个 AI 生成提交信息 */
+    | { type: "pickCommitAi" }
+    /** 生成中点了停止 */
+    | { type: "cancelCommitAi" }
     /** 打开冲突文件的三栏合并（不能三栏合并的冲突改为选择用哪一边） */
     | { type: "openConflict"; path: string }
     /** 整个文件用某一边的版本并标记已解决 */
@@ -382,6 +392,14 @@ export type ExtensionMessage =
     | { type: "showHistory"; root: string; path: string; follow: boolean }
     /** 定位到「未提交的改动」，显示冲突文件 */
     | { type: "showConflicts" }
+    /** VS Code 源代码管理提交输入框的内容（在那边改了、AI 生成了，或刚切到这个仓库） */
+    | { type: "commitMessage"; root: string; value: string }
+    /** commitWithMessage 结束：ok 为是否已提交 */
+    | { type: "commitDone"; root: string; ok: boolean }
+    /** AI 生成提交信息开始 / 结束 */
+    | { type: "commitGenerating"; root: string; busy: boolean }
+    /** ✨ 将用哪个 AI 生成提交信息（按设置和上次成功的）；空字符串表示没有可用的 */
+    | { type: "commitAi"; label: string }
     /** current：当前编辑器的文件（相对仓库根目录，不在本仓库时没有）；recent：最近使用的路径，新的在前（不在已跟踪文件里的按目录算，不跟踪重命名） */
     /** tree：根目录及 reveal 各级上层目录的下一层；reveal：实际定位到的路径（不存在时没有） */
     | { type: "pathOptions"; root: string; current?: string; recent: PathMatch[]; tree: Record<string, PathDir>; reveal?: string }

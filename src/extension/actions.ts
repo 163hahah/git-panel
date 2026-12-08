@@ -1,4 +1,5 @@
-import { lstat } from "fs/promises";
+import { lstat, rm, writeFile } from "fs/promises";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import type {
@@ -17,6 +18,7 @@ import type {
     WorkingFilesAction,
 } from "../shared/protocol";
 import { conflictKindText, kConflictSides } from "../shared/protocol";
+import { commitAiLabel as aiLabel, generateCommitMessageWithAi, type CommitAi } from "./commitAi";
 import { GitError, type Git } from "./git";
 import type { GitExtension, GitRepository } from "./gitApi";
 import type { MergeToolRequest } from "./mergeTool";
@@ -68,7 +70,7 @@ function errorText(e: unknown): string {
 }
 
 /** 内置 Git 扩展中对应 root 的仓库（用于读写源代码管理的提交输入框） */
-function getGitRepository(root: string): GitRepository | undefined {
+export function getGitRepository(root: string): GitRepository | undefined {
     const ext = vscode.extensions.getExtension<GitExtension>("vscode.git");
     if (!ext?.isActive) {
         return undefined;
@@ -1317,10 +1319,6 @@ export class Actions {
         if (!root) {
             return;
         }
-        if (action === "commit" && !paths.length) {
-            await vscode.commands.executeCommand("workbench.view.scm");
-            return;
-        }
         const wanted = new Set(paths);
         const files = (await this.git.getWorkingChanges(root)).filter((f) => wanted.has(f.path) && !(f.conflict && !f.conflict.resolved));
         if (!files.length) {
@@ -1337,9 +1335,6 @@ export class Actions {
                 return;
             case "ignore":
                 await this.ignoreFiles(root, files, dirs);
-                return;
-            case "commit":
-                await this.stageForCommit(root, files);
                 return;
             case "stage":
             case "unstage":
@@ -1579,30 +1574,144 @@ export class Actions {
     }
 
     /**
-     * 「提交…」：暂存选中的文件，然后打开源代码管理，在那里填写提交信息提交。
-     * 不动暂存区里的其他文件；若还有别的已暂存文件，提示提交时会一起提交。
+     * 暂存勾选的文件（含未跟踪的新文件），返回它们涉及的全部路径（重命名带原路径）；没有可操作的改动或暂存失败时返回 undefined。
+     * 未解决的冲突文件不参与。
      */
-    private async stageForCommit(root: string, files: ChangedFile[]): Promise<void> {
-        const paths = Actions.pathsOf(files);
-        // 已暂存删除等匹配不到的路径跳过，全部都已暂存时直接打开源代码管理
-        const toAdd = await this.matchablePaths(root, paths, true);
+    private async stagePicked(root: string, paths: string[]): Promise<string[] | undefined> {
+        const wanted = new Set(paths);
+        const files = (await this.git.getWorkingChanges(root)).filter((f) => wanted.has(f.path) && !(f.conflict && !f.conflict.resolved));
+        if (!files.length) {
+            void vscode.window.showInformationMessage("勾选的文件已没有可提交的改动。");
+            this.host.refresh();
+            return undefined;
+        }
+        const all = Actions.pathsOf(files);
+        // 已暂存删除等工作区里没有的路径不用 add
+        const toAdd = await this.matchablePaths(root, all, true);
         if (toAdd.length) {
             const ok = await this.run(root, `暂存 ${files.length} 个文件`, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], {
                 input: toAdd.join("\0"),
             });
             if (!ok) {
-                return;
+                return undefined;
             }
         }
-        await vscode.commands.executeCommand("workbench.view.scm");
-        const mine = new Set(paths);
-        const others = (await this.git.exec(root, ["diff", "--cached", "--name-only", "-z"]).catch(() => ""))
-            .split("\0")
-            .filter((p) => p && !mine.has(p));
-        if (others.length) {
-            void vscode.window.showWarningMessage(
-                `已暂存选中的 ${files.length} 个文件。暂存区里还有 ${others.length} 个其他文件（如 ${others.slice(0, 3).join("、")}），提交时会一起提交，不需要的话在源代码管理里取消暂存。`
-            );
+        return all;
+    }
+
+    /**
+     * 用 AI 生成提交信息（Copilot / 通义灵码 / GitLens，见 commitAi.ts）。这几个都是「暂存区有改动时只看暂存区，
+     * 否则看全部改动」，所以先把勾选的文件暂存，让生成内容对上要提交的文件。
+     * 结果写进源代码管理输入框，onChange 时调用方同步给面板。返回成功生成的 AI。
+     */
+    async generateCommitMessage(paths: string[], onChange: () => void): Promise<CommitAi | undefined> {
+        const root = this.requireRoot();
+        if (!root) {
+            return undefined;
+        }
+        const repo = getGitRepository(root);
+        if (!repo) {
+            void vscode.window.showWarningMessage("VS Code 的 Git 扩展还没有识别这个仓库，无法用 AI 生成提交信息。");
+            return undefined;
+        }
+        if (paths.length && !(await this.stagePicked(root, paths))) {
+            return undefined;
+        }
+        return generateCommitMessageWithAi(repo, this.host.globalState, onChange);
+    }
+
+    /** ✨ 按钮提示里「将用哪个 AI 生成」，空字符串表示没有可用的 */
+    commitAiLabel(): Promise<string> {
+        return aiLabel(this.host.globalState);
+    }
+
+    /**
+     * 面板里的提交信息输入框提交：paths 为勾选的文件，先暂存它们（含未跟踪的新文件），再只提交这些文件
+     * （git commit -- 路径，暂存区里其他没勾选的文件不会被带上，保持已暂存）；paths 为空时提交整个暂存区。
+     * 合并 / cherry-pick / revert 进行中 git 不允许只提交部分文件，此时提交整个暂存区。
+     * 提交信息写进临时文件用 -F 传（标准输入要留给路径列表），换行、引号、中文都原样保留。
+     * push 为 true 时提交成功后推送当前分支。返回是否已提交。
+     */
+    async commitWithMessage(paths: string[], message: string, push: boolean): Promise<boolean> {
+        const root = this.requireRoot();
+        if (!root) {
+            return false;
+        }
+        if (!message.trim()) {
+            void vscode.window.showWarningMessage("请先填写提交信息。");
+            return false;
+        }
+        let commitPaths: string[] = [];
+        if (paths.length) {
+            const all = await this.stagePicked(root, paths);
+            if (!all) {
+                return false;
+            }
+            if (!(await this.git.getOperation(root).catch(() => undefined))) {
+                commitPaths = await this.matchablePaths(root, all, false);
+            }
+        } else if (!(await this.git.exec(root, ["diff", "--cached", "--name-only", "-z"]).catch(() => "")).length) {
+            void vscode.window.showInformationMessage("暂存区没有改动。请先勾选要提交的文件。");
+            return false;
+        }
+
+        const msgFile = path.join(os.tmpdir(), `git-panel-commit-${process.pid}-${Date.now()}.txt`);
+        await writeFile(msgFile, message, "utf8");
+        let ok: boolean;
+        try {
+            const args = commitPaths.length
+                ? ["--literal-pathspecs", "commit", "-F", msgFile, "--pathspec-from-file=-", "--pathspec-file-nul"]
+                : ["commit", "-F", msgFile];
+            ok = await this.run(root, "提交", args, commitPaths.length ? { input: commitPaths.join("\0") } : {});
+        } finally {
+            void rm(msgFile, { force: true });
+        }
+        if (!ok) {
+            return false;
+        }
+        if (push) {
+            await this.pushAfterCommit(root);
+        } else {
+            const { head, headBranch } = await this.git.getHead(root);
+            void vscode.window.showInformationMessage(`已提交 ${head?.slice(0, 8) ?? ""} 到 ${headBranch ?? "游离 HEAD"}。`);
+        }
+        return true;
+    }
+
+    /** 「提交并推送」的推送部分：用户已选择推送，不再二次确认；没有上游时推送到远程同名分支并设为上游 */
+    private async pushAfterCommit(root: string): Promise<void> {
+        const refs = await this.host.loadRefs(root);
+        const ref = refs.headBranch;
+        if (!ref) {
+            void vscode.window.showWarningMessage(`已提交，但当前是游离 HEAD，没有推送。`);
+            return;
+        }
+        const branch = refs.local.find((b) => b.name === ref);
+        if (branch?.upstream && !branch.gone) {
+            if (branch.behind) {
+                void vscode.window.showWarningMessage(
+                    `已提交，但远程 ${branch.upstream} 有 ${branch.behind} 个本地没有的提交，推送会被拒绝，没有推送。请先 Pull 再推送。`
+                );
+                return;
+            }
+            const remoteName = branch.upstream.slice(0, branch.upstream.indexOf("/"));
+            const remoteBranch = branch.upstream.slice(remoteName.length + 1);
+            if (await this.run(root, `推送 ${ref} → ${branch.upstream}`, ["push", remoteName, `${ref}:${remoteBranch}`])) {
+                void vscode.window.showInformationMessage(`已提交并推送到 ${branch.upstream}。`);
+            }
+            return;
+        }
+        const remotes = (await this.git.exec(root, ["remote"])).split(/\r?\n/).filter(Boolean);
+        if (!remotes.length) {
+            void vscode.window.showWarningMessage(`已提交，但仓库没有配置远程，没有推送。`);
+            return;
+        }
+        const remoteName = remotes.length === 1 ? remotes[0] : await vscode.window.showQuickPick(remotes, { placeHolder: `已提交。把 ${ref} 推送到哪个远程？` });
+        if (!remoteName) {
+            return;
+        }
+        if (await this.run(root, `发布分支 ${ref} → ${remoteName}/${ref}`, ["push", "-u", remoteName, ref])) {
+            void vscode.window.showInformationMessage(`已提交并发布分支到 ${remoteName}/${ref}。`);
         }
     }
 

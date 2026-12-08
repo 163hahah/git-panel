@@ -13,7 +13,8 @@ import type {
     WebviewMessage,
 } from "../shared/protocol";
 import { kEmptyTree, kUncommitted, kWorkingTree, parseBranchCompareKey } from "../shared/protocol";
-import type { Actions } from "./actions";
+import { getGitRepository, type Actions } from "./actions";
+import { cancelCommitAi, pickCommitAi } from "./commitAi";
 import { GitError, type Git } from "./git";
 import { Highlighter } from "./highlighter";
 import { keyOf, type RepoTracker } from "./repoTracker";
@@ -55,6 +56,12 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
     private readonly highlighter = new Highlighter();
     /** 路径下拉用的已跟踪文件 / 目录列表和目录树；打开路径下拉时重新取 */
     private readonly pathIndex = new Map<string, PathIndex>();
+    /**
+     * 每个仓库最近一次与 webview 对齐过的提交信息（key 为 keyOf(root)）。内置 git 扩展的输入框没有变化事件，
+     * 面板可见时每秒比对一次，在源代码管理那边改了（含 AI 生成）才推给 webview。
+     */
+    private readonly commitMsgSynced = new Map<string, string>();
+    private readonly commitMsgTimer = setInterval(() => this.syncCommitMessage(), 1000);
 
     constructor(
         private readonly extensionUri: vscode.Uri,
@@ -67,6 +74,7 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         this.disposables.push(
             tracker.onDidChange(() => {
                 this.postState();
+                this.syncCommitMessage(true);
                 this.refsSignature = "";
                 void this.pushRefs();
                 this.watchCurrent();
@@ -87,7 +95,15 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     this.resetHighlight(false);
                 }
             }),
-            vscode.extensions.onDidChange(() => this.resetHighlight(true))
+            vscode.extensions.onDidChange(() => {
+                this.resetHighlight(true);
+                void this.postCommitAi();
+            }),
+            vscode.workspace.onDidChangeConfiguration((e) => {
+                if (e.affectsConfiguration("gitPanel.commitMessageAI") || e.affectsConfiguration("gitlens.ai.enabled")) {
+                    void this.postCommitAi();
+                }
+            })
         );
         this.watchCurrent();
         void this.pushRefs();
@@ -106,6 +122,7 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         this.disposables.forEach((d) => d.dispose());
         this.watcher?.dispose();
         clearTimeout(this.refreshTimer);
+        clearInterval(this.commitMsgTimer);
     }
 
     resolveWebviewView(view: vscode.WebviewView): void {
@@ -121,6 +138,7 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
             if (view.visible) {
                 this.refsSignature = "";
                 void this.pushRefs();
+                this.syncCommitMessage(true);
             }
         }, undefined, this.disposables);
         view.onDidDispose(() => {
@@ -357,6 +375,32 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
         void this.view?.webview.postMessage(message);
     }
 
+    /** 告诉 webview ✨ 将用哪个 AI 生成提交信息 */
+    private async postCommitAi(): Promise<void> {
+        if (this.ready) {
+            this.post({ type: "commitAi", label: await this.getActions().commitAiLabel() });
+        }
+    }
+
+    /** 把当前仓库源代码管理输入框的内容推给 webview：变了才发；force 时总发（webview 刚就绪、切换了仓库、面板重新显示） */
+    private syncCommitMessage(force = false): void {
+        const root = this.currentRoot();
+        if (!root || !this.ready || !this.view?.visible) {
+            return;
+        }
+        const repo = getGitRepository(root);
+        if (!repo) {
+            return;
+        }
+        const value = repo.inputBox.value;
+        const key = keyOf(root);
+        if (!force && this.commitMsgSynced.get(key) === value) {
+            return;
+        }
+        this.commitMsgSynced.set(key, value);
+        this.post({ type: "commitMessage", root, value });
+    }
+
     private postState(): void {
         this.post({
             type: "state",
@@ -451,6 +495,8 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                         this.post({ type: "showConflicts" });
                     }
                     this.refsSignature = "";
+                    this.syncCommitMessage(true);
+                    void this.postCommitAi();
                     await this.pushRefs(true);
                     return;
                 }
@@ -494,6 +540,57 @@ export class LogViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     return;
                 case "workingFilesAction":
                     await this.getActions().workingFilesAction(m.action, m.paths, m.dirs ?? []);
+                    return;
+                case "setCommitMessage": {
+                    const repo = getGitRepository(m.root);
+                    if (repo) {
+                        repo.inputBox.value = m.value;
+                    }
+                    this.commitMsgSynced.set(keyOf(m.root), m.value);
+                    return;
+                }
+                case "commitWithMessage": {
+                    const ok = await this.getActions().commitWithMessage(m.paths, m.message, m.push).catch((e) => {
+                        void vscode.window.showErrorMessage(`提交失败：${String(e)}`);
+                        return false;
+                    });
+                    if (root) {
+                        if (ok) {
+                            // 提交成功：两边的提交信息都清空
+                            const repo = getGitRepository(root);
+                            if (repo) {
+                                repo.inputBox.value = "";
+                            }
+                            this.commitMsgSynced.set(keyOf(root), "");
+                        }
+                        this.post({ type: "commitDone", root, ok });
+                    }
+                    return;
+                }
+                case "generateCommitMessage": {
+                    if (!root) {
+                        return;
+                    }
+                    this.post({ type: "commitGenerating", root, busy: true });
+                    let used: string | undefined;
+                    try {
+                        used = await this.getActions().generateCommitMessage(m.paths, () => this.syncCommitMessage());
+                    } finally {
+                        // 不管生成成功与否都把输入框当前内容推一次，面板以它为准
+                        this.post({ type: "commitGenerating", root, busy: false });
+                        this.syncCommitMessage(true);
+                        void this.postCommitAi();
+                    }
+                    if (used === "lingma" || used === "gitlens") {
+                        // 这两个会把左侧切到源代码管理，生成完把焦点拉回面板的输入框
+                        void vscode.commands.executeCommand(`${LogViewProvider.viewId}.focus`);
+                    }
+                    return;
+                }
+                case "pickCommitAi":
+                    await pickCommitAi();
+                    return;                case "cancelCommitAi":
+                    cancelCommitAi();
                     return;
                 case "openConflict":
                     await this.getActions().openConflict(m.path);

@@ -1206,7 +1206,7 @@ function tagMenu(name: string): MenuItem[] {
 function workingMenu(): MenuItem[] {
     const act = (action: WorkingAction) => () => post({ type: "workingAction", action });
     return [
-        { label: "提交…", run: () => post({ type: "workingFilesAction", action: "commit", paths: [] }), icon: kMenuIcons.commit },
+        { label: "提交…", run: () => focusCommitBox([]), icon: kMenuIcons.commit },
         { label: "Stash 改动…", run: act("stash"), icon: kMenuIcons.stash },
         { label: "打开源代码管理", run: act("openScm"), icon: kMenuIcons.scm },
         "-",
@@ -2809,6 +2809,9 @@ function renderDetails(): void {
 
     const checkable = d.to === kWorkingTree ? checkableFiles(d) : [];
     const showPickBar = d.to === kWorkingTree && d.files.length > 0;
+    // 提交信息输入框在重绘前后是同一个元素，只是搬了位置；innerHTML 会把它摘下来，焦点和光标要自己恢复
+    const ta = commitTextarea();
+    const keepFocus = !!ta && document.activeElement === ta ? { start: ta.selectionStart, end: ta.selectionEnd, scroll: ta.scrollTop } : undefined;
     el.innerHTML = `
 <div class="files-header">` +
         (checkable.length ? checkHtml(checkState(checkable), "data-check-all", "全选 / 取消全选") : "") +
@@ -2817,13 +2820,11 @@ function renderDetails(): void {
         `<span class="files-mode" title="改动文件的显示方式">` +
         `<a data-files-mode="tree" class="${ui.flatFiles ? "" : "active"}" title="按目录树显示">树形</a>` +
         `<a data-files-mode="flat" class="${ui.flatFiles ? "active" : ""}" title="平铺列表，目录显示在文件名后">平铺</a></span></div>` +
-        (showPickBar
-            ? `<div class="pick-bar">${pickActsHtml()}<button class="text-btn files-commit" data-commit-files></button></div>`
-            : "") +
+        (showPickBar ? `<div class="pick-bar">${pickActsHtml()}</div><div data-commit-slot></div>` : "") +
         `<div class="file-tree">${lines.join("") || `<div class="dim pad">${emptyText}</div>`}</div>
 ${info ? `<div class="info-splitter" title="拖动调整高度，双击恢复默认"></div>` : ""}
 ${info}`;
-    updateCommitButton();
+    mountCommitBox(el, keepFocus);
     updatePickBar();
     applyInfoHeight();
     el.querySelector(".f-item.related")?.scrollIntoView({ block: "nearest" });
@@ -2864,18 +2865,218 @@ function compareCommitsTitle(c: NonNullable<DetailsPayload["compare"]>): string 
           : `提交列表只显示 ${c.base} 有、${c.ref} 没有的提交`;
 }
 
-/** 「提交…」按钮：勾选了文件时暂存这些文件再打开源代码管理，否则只打开源代码管理 */
-function updateCommitButton(): void {
-    const btn = $("details").querySelector<HTMLElement>("[data-commit-files]");
-    if (!btn) {
+// ------------------------------------------------------------------ 提交信息输入框
+
+/**
+ * 「未提交的改动」里的提交信息输入框 + 「仅提交」「提交并推送」按钮。整个面板只建一次，每次重绘详情时搬进新位置，
+ * 输入内容、光标、撤销记录都不丢。内容按仓库分开存，并与 VS Code 源代码管理的提交输入框双向同步。
+ */
+let commitBox: HTMLElement | undefined;
+/** 输入框当前内容属于哪个仓库 */
+let commitBoxRoot: string | null = null;
+/** 每个仓库的提交信息草稿 */
+const commitDrafts = new Map<string, string>();
+/** 本地输入还没同步给扩展（防抖中）；此时以本地为准，忽略扩展推来的旧内容 */
+let commitSyncTimer: number | undefined;
+/** 提交中，按钮置灰，等 commitDone */
+let committing = false;
+/** 右键「提交…」后，等「未提交的改动」渲染出来再把焦点放进输入框 */
+let pendingCommitFocus = false;
+/** AI 正在生成提交信息，输入框只读、按钮置灰，等 commitGenerating busy=false */
+let generating = false;
+/** ✨ 将用哪个 AI 生成（扩展按设置和上次成功的推来）；空字符串表示没有可用的，undefined 表示还不知道 */
+let commitAiName: string | undefined;
+
+/** 生成中显示的停止图标：圆圈里一个实心方块 */
+const kStopIcon = kTreeIcon(`<circle cx="8" cy="8" r="6.2"/><rect x="5.7" y="5.7" width="4.6" height="4.6" rx="0.8" fill="currentColor" stroke="none"/>`);
+/** 已点了停止、还在等 AI 结束（GitLens 不能中途取消，要等它跑完） */
+let stoppingAi = false;
+
+const kSparkleIcon = kTreeIcon(
+    `<path d="M6.5 2.2 7.7 5.8l3.6 1.2-3.6 1.2-1.2 3.6-1.2-3.6L1.7 7l3.6-1.2z"/><path d="M12.2 9.6l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z"/>`
+);
+
+function commitTextarea(): HTMLTextAreaElement | undefined {
+    return commitBox?.querySelector("textarea") ?? undefined;
+}
+
+function ensureCommitBox(): HTMLElement {
+    if (commitBox) {
+        return commitBox;
+    }
+    const box = document.createElement("div");
+    box.className = "commit-box";
+    box.innerHTML =
+        `<div class="commit-msg-wrap">` +
+        `<textarea class="commit-msg" rows="3" spellcheck="false" placeholder="提交信息（Ctrl+Enter 提交并推送）"></textarea>` +
+        `<button class="icon-btn commit-ai" data-commit-ai></button>` +
+        `</div>` +
+        `<div class="commit-btns">` +
+        `<button class="text-btn" data-commit="commit"></button>` +
+        `<button class="text-btn primary" data-commit="push"></button>` +
+        `</div>`;
+    const ta = box.querySelector("textarea")!;
+    ta.addEventListener("input", () => {
+        if (commitBoxRoot) {
+            commitDrafts.set(commitBoxRoot, ta.value);
+        }
+        clearTimeout(commitSyncTimer);
+        commitSyncTimer = window.setTimeout(flushCommitSync, 300);
+        updateCommitButtons();
+    });
+    ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            doCommit(true);
+        }
+    });
+    commitBox = box;
+    return box;
+}
+
+/** 把还在防抖中的输入立即同步给扩展（写进源代码管理输入框） */
+function flushCommitSync(): void {
+    if (commitSyncTimer === undefined) {
+        return;
+    }
+    clearTimeout(commitSyncTimer);
+    commitSyncTimer = undefined;
+    const ta = commitTextarea();
+    if (ta && commitBoxRoot) {
+        post({ type: "setCommitMessage", root: commitBoxRoot, value: ta.value });
+    }
+}
+
+/** 重绘详情后把输入框放回占位处；换了仓库时换成那个仓库的草稿 */
+function mountCommitBox(el: HTMLElement, keepFocus?: { start: number; end: number; scroll: number }): void {
+    const slot = el.querySelector("[data-commit-slot]");
+    if (!slot) {
+        return;
+    }
+    const box = ensureCommitBox();
+    const ta = commitTextarea()!;
+    if (commitBoxRoot !== current) {
+        flushCommitSync();
+        commitBoxRoot = current;
+        ta.value = (current && commitDrafts.get(current)) ?? "";
+        keepFocus = undefined;
+    }
+    slot.replaceWith(box);
+    updateCommitButtons();
+    if (keepFocus) {
+        ta.focus();
+        ta.setSelectionRange(keepFocus.start, keepFocus.end);
+        ta.scrollTop = keepFocus.scroll;
+    } else if (pendingCommitFocus) {
+        pendingCommitFocus = false;
+        ta.focus();
+    }
+}
+
+/** 勾选了文件时只提交这些文件，否则提交暂存区；没有可提交的或没写提交信息时置灰 */
+function updateCommitButtons(): void {
+    const ta = commitTextarea();
+    if (!commitBox || !ta) {
         return;
     }
     const n = pickedTargets().length;
-    btn.innerHTML = `${kUiIcons.check}<span>${n ? `提交 (${n})…` : "提交…"}</span>`;
-    btn.classList.toggle("primary", n > 0);
-    btn.title = n
-        ? `暂存勾选的 ${n} 个文件，然后在源代码管理里填写提交信息`
-        : "打开源代码管理填写提交信息；勾选文件后，可只暂存并提交这些文件";
+    const staged = details?.to === kWorkingTree ? details.files.filter((f) => f.staged).length : 0;
+    const hasMsg = !!ta.value.trim();
+    const what = n ? ` (${n})` : "";
+    const ai = commitBox.querySelector<HTMLButtonElement>("button[data-commit-ai]");
+    if (ai) {
+        // 生成中换成红色的停止图标，点它停止生成
+        ai.disabled = committing || (!generating && !details?.files.length);
+        if (ai.classList.contains("busy") !== generating || !ai.innerHTML) {
+            ai.classList.toggle("busy", generating);
+            ai.innerHTML = generating ? kStopIcon : kSparkleIcon;
+        }
+        const who = commitAiName || "AI";
+        ai.title = generating
+            ? stoppingAi
+                ? "正在停止…"
+                : `${who} 正在生成提交信息…点击停止`
+            : (commitAiName === ""
+                  ? "没有找到可用的 AI（Copilot / 通义灵码 / GitLens），点击查看说明"
+                  : n
+                    ? `用 ${who} 按勾选的 ${n} 个文件生成提交信息（会先暂存它们，并覆盖输入框里的内容）`
+                    : staged
+                      ? `用 ${who} 按暂存区里的 ${staged} 个文件生成提交信息（会覆盖输入框里的内容）`
+                      : `用 ${who} 按全部改动生成提交信息（会覆盖输入框里的内容）`) + "\n右键：选择用哪个 AI";
+    }
+    ta.readOnly = generating;
+    const title = generating
+        ? "正在生成提交信息…"
+        : committing
+          ? "提交中…"
+        : !n && !staged
+          ? "请先勾选要提交的文件"
+          : !hasMsg
+            ? "请先填写提交信息"
+            : n
+              ? `只提交勾选的 ${n} 个文件（会先暂存它们；暂存区里没勾选的文件不会一起提交）`
+              : `提交暂存区里的 ${staged} 个文件`;
+    commitBox.querySelectorAll<HTMLButtonElement>("button[data-commit]").forEach((b) => {
+        const push = b.dataset.commit === "push";
+        b.innerHTML = push ? `${kMenuIcons.push}<span>提交并推送${what}</span>` : `${kUiIcons.check}<span>仅提交${what}</span>`;
+        b.disabled = committing || generating || !hasMsg || (!n && !staged);
+        b.title = push && !b.disabled ? `${title}，然后推送当前分支（Ctrl+Enter）` : title;
+    });
+}
+
+function doCommit(push: boolean): void {
+    const ta = commitTextarea();
+    if (!ta || committing || generating || details?.to !== kWorkingTree) {
+        return;
+    }
+    if (!ta.value.trim()) {
+        ta.focus();
+        return;
+    }
+    const files = pickedTargets();
+    if (!files.length && !details.files.some((f) => f.staged)) {
+        return;
+    }
+    flushCommitSync();
+    committing = true;
+    updateCommitButtons();
+    post({ type: "commitWithMessage", paths: files.map((f) => f.path), message: ta.value, push });
+}
+
+/** ✨：让 AI 按勾选的文件（没勾选时按暂存区，暂存区也空时按全部改动）生成提交信息，结果经 commitMessage 回填 */
+function generateCommitMessage(): void {
+    if (generating) {
+        // 生成中再点：停止
+        if (!stoppingAi) {
+            stoppingAi = true;
+            post({ type: "cancelCommitAi" });
+            updateCommitButtons();
+        }
+        return;
+    }
+    if (committing || details?.to !== kWorkingTree) {
+        return;
+    }
+    flushCommitSync();
+    post({ type: "generateCommitMessage", paths: pickedTargets().map((f) => f.path) });
+}
+
+/** 右键「提交…」：勾选这些文件（为空时不改勾选），切到「未提交的改动」并把焦点放进提交信息输入框 */
+function focusCommitBox(files: ChangedFile[]): void {
+    if (files.length) {
+        pickedFiles.clear();
+        files.forEach((f) => pickedFiles.add(f.path));
+        syncPickedDom();
+    }
+    const ta = commitTextarea();
+    if (selected.length === 1 && selected[0] === kUncommitted && ta?.isConnected) {
+        ta.focus();
+        return;
+    }
+    pendingCommitFocus = true;
+    if (!(selected.length === 1 && selected[0] === kUncommitted)) {
+        showConflictFiles();
+    }
 }
 
 /** 未提交的改动：标题栏里固定显示的批量操作按钮，作用于勾选的文件，没勾选时置灰 */
@@ -3004,7 +3205,7 @@ function syncPickedDom(): void {
             setCheck(all, checkState(checkableFiles(d)));
         }
     }
-    updateCommitButton();
+    updateCommitButtons();
 }
 
 /** 未提交的改动里文件行悬停时的快捷按钮；第三个按未暂存 / 已暂存显示「暂存」或「取消暂存」 */
@@ -3100,6 +3301,8 @@ function postFilesAction(action: WorkingFilesAction, files: ChangedFile[], dirs?
     post({ type: "workingFilesAction", action, paths: files.map((f) => f.path), dirs });
 }
 
+
+
 /** 针对未提交改动里一组文件的菜单项（文件右键、目录右键共用） */
 function workingFilesMenu(files: ChangedFile[], what: string, dirs?: string[]): MenuItem[] {
     const untracked = files.filter((f) => f.untracked).length;
@@ -3107,7 +3310,7 @@ function workingFilesMenu(files: ChangedFile[], what: string, dirs?: string[]): 
         // 全部已暂存时「暂存」置灰；暂存区里没有这些文件的任何内容时「取消暂存」置灰（暂存后又改过的也能取消）
         { label: `暂存${what}`, run: () => postFilesAction("stage", files), disabled: files.every((f) => f.staged === "full"), icon: kMenuIcons.stage },
         { label: `取消暂存${what}`, run: () => postFilesAction("unstage", files), disabled: !files.some((f) => f.staged), icon: kMenuIcons.unstage },
-        { label: `提交${what}…`, run: () => postFilesAction("commit", files), icon: kMenuIcons.commit },
+        { label: `提交${what}…`, run: () => focusCommitBox(files), icon: kMenuIcons.commit },
         { label: `Stash ${what}…`, run: () => postFilesAction("stash", files), icon: kMenuIcons.stash },
         {
             label: untracked && untracked < files.length ? `加入 .gitignore（其中 ${untracked} 个未跟踪文件）` : "加入 .gitignore",
@@ -3247,11 +3450,22 @@ function onDetailsClick(e: MouseEvent): void {
         }
         return;
     }
-    if (target.closest("[data-commit-files]")) {
-        if (e.type === "click" && details) {
-            const d = details;
-            post({ type: "workingFilesAction", action: "commit", paths: d.files.filter((f) => pickedFiles.has(f.path) && pickable(f)).map((f) => f.path) });
+    // 提交信息输入框：✨ 生成、按钮提交，点输入框本身不做别的
+    const aiBtn = target.closest<HTMLButtonElement>("button[data-commit-ai]");
+    if (aiBtn) {
+        if (e.type === "click" && !aiBtn.disabled) {
+            generateCommitMessage();
         }
+        return;
+    }
+    const commitBtn = target.closest<HTMLButtonElement>("button[data-commit]");
+    if (commitBtn) {
+        if (e.type === "click" && !commitBtn.disabled) {
+            doCommit(commitBtn.dataset.commit === "push");
+        }
+        return;
+    }
+    if (target.closest(".commit-box")) {
         return;
     }
     // 未提交的改动：标题栏的批量操作按钮
@@ -3320,6 +3534,12 @@ function onDetailsClick(e: MouseEvent): void {
 }
 
 function onDetailsContext(e: MouseEvent): void {
+    // ✨ 右键：选择用哪个 AI 生成提交信息
+    if ((e.target as HTMLElement).closest("[data-commit-ai]")) {
+        e.preventDefault();
+        post({ type: "pickCommitAi" });
+        return;
+    }
     // 未提交的改动：右键目录，对目录下的全部改动文件操作
     const dirEl = (e.target as HTMLElement).closest<HTMLElement>("[data-dir]");
     if (dirEl && details?.to === kWorkingTree) {
@@ -3471,6 +3691,45 @@ window.addEventListener("message", (event: MessageEvent<ExtensionMessage>) => {
         case "showConflicts":
             showConflictFiles();
             return;
+        case "commitMessage": {
+            // 本地还有没同步出去的输入时以本地为准
+            if (m.root === commitBoxRoot && commitSyncTimer !== undefined) {
+                return;
+            }
+            commitDrafts.set(m.root, m.value);
+            const ta = commitTextarea();
+            if (ta && m.root === commitBoxRoot && ta.value !== m.value) {
+                ta.value = m.value;
+                updateCommitButtons();
+            }
+            return;
+        }
+        case "commitAi":
+            commitAiName = m.label;
+            updateCommitButtons();
+            return;
+        case "commitGenerating":
+            generating = m.busy;
+            stoppingAi = false;
+            updateCommitButtons();
+            if (!m.busy && m.root === commitBoxRoot) {
+                commitTextarea()?.focus();
+            }
+            return;
+        case "commitDone": {
+            committing = false;
+            if (m.ok) {
+                commitDrafts.set(m.root, "");
+                const ta = commitTextarea();
+                if (ta && m.root === commitBoxRoot) {
+                    clearTimeout(commitSyncTimer);
+                    commitSyncTimer = undefined;
+                    ta.value = "";
+                }
+            }
+            updateCommitButtons();
+            return;
+        }
         case "details":
             if (m.root === current && m.payload.hashes.join() === selected.join()) {
                 details = m.payload;

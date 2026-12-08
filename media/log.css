@@ -1380,14 +1380,88 @@ button:disabled {
     background: none;
 }
 
-/* 未提交的改动：「提交…」按钮靠右，勾选文件后高亮为主按钮 */
-.files-commit {
+/* 未提交的改动：提交信息输入框，按钮在下方靠右 */
+.commit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
     flex-shrink: 0;
-    margin-left: auto;
 }
 
-.files-commit.primary {
+/* ✨ 按钮浮在输入框右上角，输入框右侧留出位置 */
+.commit-msg-wrap {
+    position: relative;
+    display: flex;
+}
+
+.commit-ai {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 22px;
+    height: 22px;
+}
+
+/* 生成中：红色停止图标，轻微呼吸，点它停止 */
+.commit-ai.busy {
+    color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.commit-ai.busy svg {
+    width: 16px;
+    height: 16px;
+    animation: commit-ai-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes commit-ai-pulse {
+    50% {
+        opacity: 0.45;
+    }
+}
+
+.commit-msg {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 44px;
+    max-height: 40vh;
+    resize: vertical;
+    padding: 4px 28px 4px 6px;
+    font: inherit;
+    line-height: 1.4;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, var(--border));
+    border-radius: 2px;
+    outline: none;
+}
+
+.commit-msg:focus {
+    border-color: var(--vscode-focusBorder);
+}
+
+.commit-msg::placeholder {
+    color: var(--vscode-input-placeholderForeground);
+}
+
+.commit-btns {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.commit-btns .text-btn {
+    border-color: var(--border);
+}
+
+.commit-btns .text-btn.primary {
     border-color: var(--vscode-button-background);
+}
+
+.commit-btns .text-btn.primary:disabled {
+    background: none;
+    color: var(--vscode-foreground);
 }
 
 /* 「显示历史」时与该路径相关的文件 */
